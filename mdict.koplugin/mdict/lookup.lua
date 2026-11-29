@@ -10,6 +10,7 @@ These two, and a `word` taken from the entry's markup, are made when first read.
 ]]
 
 local Html = require("mdict/html")
+local Monokakido = require("mdict/monokakido")
 
 local Lookup = {}
 
@@ -262,6 +263,43 @@ function Lookup.trimRepeats(entries)
     return out
 end
 
+local function make_result(d, entry, word, panel)
+    local html
+    local function entry_html()
+        if not html then
+            if panel then
+                local sections = {}
+                for i, member in ipairs(panel.entries) do sections[i] = d:entryHtml(member.record) end
+                html = table.concat(sections, '<hr class="entry-divider">')
+            else
+                html = d:entryHtml(entry.record)
+            end
+        end
+        return html
+    end
+    return lazy({
+        dict = d.title,
+        word = word,
+        is_html = true,
+        dictionary_resource_directory = d.res_dir,
+        mdict = lazy({ id = d.id, anchor = entry.anchor, key = entry.key, fuzzy = entry.fuzzy }, { html = entry_html }),
+    }, {
+        definition = function() return Html.stripScripts(entry_html()) end,
+        word = function() return Lookup.headwordOf(entry_html()) or entry.lookup_word end,
+    })
+end
+
+local function tab_result(d, entry, word)
+    local tabs = { default = entry.tabs.default }
+    local result = make_result(d, entry, word, entry.tabs[tabs.default])
+    for i, panel in ipairs(entry.tabs) do
+        tabs[i] = { label = panel.label }
+        if i ~= tabs.default then tabs[i].result = make_result(d, entry, word, panel) end
+    end
+    result.mdict_tabs = tabs
+    return result
+end
+
 --- Runs the lookups. dicts: Dictionary objects in display order; words: candidate words.
 -- opts: fuzzy, display_word (shown instead of internal keys), tick (called after each
 -- dictionary, e.g. to show KOReader's lookup message once it is due).
@@ -284,24 +322,14 @@ function Lookup.run(dicts, words, opts)
                 found[#found + 1] = e
             end
         end
-        for _, e in ipairs(Lookup.trimRepeats(found)) do
-            local html
-            local function entry_html()
-                html = html or d:entryHtml(e.record)
-                return html
+        for _, e in ipairs(Lookup.trimRepeats(Monokakido.group(found, d))) do
+            if e.tabs then
+                results[#results + 1] = tab_result(d, e, opts.display_word or e.lookup_word)
+            else
+                local word = e.key
+                if Lookup.isInternalKey(word) or (e.linked and Lookup.isRecordKey(word)) then word = opts.display_word end
+                results[#results + 1] = make_result(d, e, word)
             end
-            local word = e.key
-            if Lookup.isInternalKey(word) or (e.linked and Lookup.isRecordKey(word)) then word = opts.display_word end
-            results[#results + 1] = lazy({
-                dict = d.title,
-                word = word,
-                is_html = true,
-                dictionary_resource_directory = d.res_dir,
-                mdict = lazy({ id = d.id, anchor = e.anchor, key = e.key, fuzzy = e.fuzzy }, { html = entry_html }),
-            }, {
-                definition = function() return Html.stripScripts(entry_html()) end,
-                word = function() return Lookup.headwordOf(entry_html()) or e.lookup_word end,
-            })
         end
         if failed then problems[#problems + 1] = { dict = d, state = failed } end
     end

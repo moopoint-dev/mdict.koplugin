@@ -269,6 +269,38 @@ def fixtures(out):
     repeats = [("spring", link + season + "<hr>" + link + coil + "\r\n"), ("\u3010spring\u3011", link + coil + "\r\n"),
                ("sprint", link + unit("sprint", "a short fast race") + "\r\n")]
     write(os.path.join(out, "repeats.mdx"), repeats, title="Repeats")
+    # Shared Monokakido search tabs: one article, two lists in one tab, and an unrelated hit.
+    namespace = "MONOKAKIDO:42"
+    shell_key = f"{namespace}:SearchTabs:1"
+    group_key = f"{namespace}:SearchGroup:1"
+    first_list = f"{namespace}:Search:idiom:1"
+    second_list = f"{namespace}:Search:idiom:2"
+    other_hit = "MONOKAKIDO:43:Search:idiom:1"
+    article = "marker (7)"
+
+    def member(owner, number, body):
+        return (f'<template data-mk-search-record="{owner}/{number}"></template>'
+                f'{body}<template data-mk-search-record-end></template>')
+
+    def tabs(links):
+        return (f'<div class="mk-search-tabs" data-mk-search-dictionary="{namespace}" data-mk-primary-label="Word">'
+                f'<nav class="mk-search-tablist">{links}</nav><div class="mk-search-tab-results"></div></div>')
+
+    entries = [
+        (shell_key, tabs(f'<a href="entry://{group_key}" data-mk-members="-1 -2">Phrase &amp; Idiom</a>'
+                         '<a href="entry://marker%20%287%29" data-mk-members="7">Word</a>')),
+        (first_list, member(namespace, -1, '<p><a href="entry://marker%20%287%29#sense">First phrase</a></p>')),
+        (second_list, member(namespace, -2, "<p>Second phrase</p>")),
+        (article, member(namespace, 7, '<p id="sense">A mark used as a sign.</p>')),
+        (other_hit, member("MONOKAKIDO:43", -1, "<p>An independent result.</p>")),
+        (group_key, f"@@@LINK={first_list}"),
+        (group_key, f"@@@LINK={second_list}"),
+        (f"{namespace}:SearchTabs:2", tabs(
+            f'<a href="entry://{namespace}:Search:idiom:99" data-mk-members="-99">Phrase</a>')),
+        ("missing panel", f"@@@LINK={namespace}:SearchTabs:2"),
+        ("missing panel", f"@@@LINK={other_hit}"),
+    ] + [("marker", f"@@@LINK={key}") for key in (shell_key, first_list, article, second_list, other_hit)]
+    write(os.path.join(out, "search-tabs.mdx"), entries, title="Search Tabs")
     print("fixtures written to", out)
 
 

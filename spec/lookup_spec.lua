@@ -68,6 +68,50 @@ describe("lookup", function()
         assert.equal(1, prepared)
     end)
 
+    describe("Monokakido search tabs", function()
+        local d
+        setup(function()
+            d = Dictionary.new({ path = helper.fixtures() .. "/search-tabs.mdx", cache_dir = helper.tmpdir("tabs") })
+        end)
+
+        it("consumes only the matching members and shows the primary panel first", function()
+            local results = Lookup.run({ d }, { "marker" })
+            assert.equal(2, #results)
+            local r = results[1]
+            assert.equal("marker", r.word)
+            assert.equal(2, r.mdict_tabs.default)
+            assert.equal("Phrase & Idiom", r.mdict_tabs[1].label)
+            assert.equal("Word", r.mdict_tabs[2].label)
+            assert.matches("A mark used as a sign", r.mdict.html)
+            local phrases = r.mdict_tabs[1].result.mdict.html
+            assert.matches("First phrase", phrases)
+            assert.matches("Second phrase", phrases)
+            assert.truthy(phrases:find('bword://marker%20%287%29#sense', 1, true))
+            assert.matches("An independent result", results[2].mdict.html)
+        end)
+
+        it("loads absent members via the tab links and keeps direct link lookups", function()
+            local r = Lookup.run({ d }, { "MONOKAKIDO:42:SearchTabs:1" })[1]
+            assert.matches("A mark used as a sign", r.mdict.html)
+            assert.matches("Second phrase", r.mdict_tabs[1].result.mdict.html)
+            local group = Lookup.run({ d }, { "MONOKAKIDO:42:SearchGroup:1" })
+            assert.equal(2, #group)
+            assert.is_nil(group[1].mdict_tabs)
+            assert.matches("First phrase", group[1].mdict.html)
+            local article = Lookup.run({ d }, { "marker (7)#sense" })[1]
+            assert.equal("sense", article.mdict.anchor)
+            assert.matches("A mark used as a sign", article.mdict.html)
+        end)
+
+        it("keeps the original result list when a tab member cannot be resolved", function()
+            local results = Lookup.run({ d }, { "missing panel" })
+            assert.equal(2, #results)
+            assert.is_nil(results[1].mdict_tabs)
+            assert.matches("mk%-search%-tablist", results[1].mdict.html)
+            assert.matches("An independent result", results[2].mdict.html)
+        end)
+    end)
+
     it("finds stylesheets, links and scripts where they are", function()
         local Html = require("mdict/html")
         local html = '<link rel="stylesheet" href="a.css"><LINK REL="icon" HREF="i.ico"><p class="x">'

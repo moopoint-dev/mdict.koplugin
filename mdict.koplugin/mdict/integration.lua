@@ -17,6 +17,7 @@ Hooks into KOReader's dictionary lookup.
 local Html = require("mdict/html")
 local Lookup = require("mdict/lookup")
 local clock = require("mdict/clock")
+local DictTabs = require("widgets/dicttabs")
 
 local Integration = {
     installed = false,
@@ -382,15 +383,10 @@ function Integration.installWidgetHooks()
         if stop then pcall(stop) end
     end
 
-    local function web_result(dql)
-        local r = dql.results and dql.results[dql.dict_index]
-        if not (r and r.mdict and Integration.state.widget) then return nil end
-        return r
-    end
-
     DictQuickLookup._instantiateScrollWidget = function(dql)
-        local r = web_result(dql)
-        if r then
+        if not dql.dict_frame then DictTabs.prepare(dql) end
+        local r = DictTabs.result(dql)
+        if r and r.mdict and Integration.state.widget then
             local widget = Integration.state.widget(dql, r)
             if widget then
                 -- it is a ScrollHtmlWidget, so find and text selection reach it the usual way
@@ -402,7 +398,6 @@ function Integration.installWidgetHooks()
         end
         dql.mdict_widget, dql.mdict_widget_result = nil, nil
         -- an MDict result that MuPDF shows after all (the WebView could not)
-        r = dql.results and dql.results[dql.dict_index]
         local d = r and r.mdict and not r.mdict_static and Integration.state.library:byId(r.mdict.id)
         if d then
             Integration.prepareStatic(r, d, dql.dict_font_size)
@@ -413,8 +408,9 @@ function Integration.installWidgetHooks()
 
     DictQuickLookup.update = function(dql)
         stop_sound()
-        local r = web_result(dql)
-        if r or dql.mdict_widget then
+        local previous_tabs = DictTabs.prepare(dql)
+        local r = DictTabs.result(dql)
+        if (r and r.mdict and Integration.state.widget) or dql.mdict_widget or previous_tabs or dql.mdict_tab_bar then
             -- switching to, from or between MDict entries: always build a fresh widget (or
             -- take one laid out ahead); one the reader leaves may be kept for their return
             local old = dql.text_widget
@@ -427,6 +423,7 @@ function Integration.installWidgetHooks()
             dql.shw_widget, dql.stw_widget = nil, nil
         end
         local a, b = orig_update(dql)
+        DictTabs.mount(dql, previous_tabs)
         prefetch(dql)
         return a, b
     end
@@ -436,6 +433,7 @@ function Integration.installWidgetHooks()
             stop_sound()
             dql.mdict_lookup_started, Integration.lookup_started = Integration.lookup_started, nil
             local a, b = orig_init(dql, ...)
+            DictTabs.mount(dql)
             Integration.pending_message = nil
             prefetch(dql)
             return a, b
