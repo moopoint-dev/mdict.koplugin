@@ -178,9 +178,22 @@ function WebScrollWidget:_flashTurn(before)
 end
 
 function WebScrollWidget:scrollText(direction)
+    if self.htmlbox_widget.mode == "search" then
+        return self.htmlbox_widget:scrollSearch(direction)
+    end
     local before = self.htmlbox_widget.page_number
     ScrollHtmlWidget.scrollText(self, direction)
     self:_flashTurn(before)
+end
+
+function WebScrollWidget:onScrollUp()
+    if self.htmlbox_widget.mode == "search" then return self:scrollText(-1) end
+    return ScrollHtmlWidget.onScrollUp(self)
+end
+
+function WebScrollWidget:onScrollDown()
+    if self.htmlbox_widget.mode == "search" then return self:scrollText(1) end
+    return ScrollHtmlWidget.onScrollDown(self)
 end
 
 function WebScrollWidget:scrollToRatio(ratio)

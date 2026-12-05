@@ -301,6 +301,18 @@ def fixtures(out):
         ("missing panel", f"@@@LINK={other_hit}"),
     ] + [("marker", f"@@@LINK={key}") for key in (shell_key, first_list, article, second_list, other_hit)]
     write(os.path.join(out, "search-tabs.mdx"), entries, title="Search Tabs")
+    write(os.path.join(out, "search-hkoup.mdx"), {
+        ":hkoup-search": '<section class="hkoup-search" data-hkoup-search-command data-hkoup-book="test">'
+                         '<form><input type="search"></form><nav></nav><p role="status"></p></section>'
+                         '<script src="hkoup-search.js"></script>',
+        "the capitalism": "<p>A regular lookup result.</p>",
+    }, title="HKOUP Search")
+    mono_script = '<script src="monokakido-search.js"></script>'
+    write(os.path.join(out, "search-monokakido.mdx"), {
+        ":monokakido-search": '<div data-mk-dynamic-command="OXFORD">' + mono_script + '</div>',
+        "peach": '<div data-mk-search-query="peach">' + mono_script + '</div>',
+        "cheap": '<p>An ordinary article with a headword.</p>',
+    }, title="Monokakido Search")
     print("fixtures written to", out)
 
 

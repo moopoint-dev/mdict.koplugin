@@ -118,6 +118,8 @@ function Dictionary:_checkResources()
 end
 
 function Dictionary:close()
+    self.search_command = nil
+    self.search_probe_plan, self.search_probe_recent = nil, nil
     if not self.files then return end
     for _, f in ipairs(self.files) do
         if f.index then f.index:close() end
@@ -472,7 +474,7 @@ end
 
 --- Looks up one word. Returns a list of { key, ord, record, anchor }, or nil and "indexing"/error.
 -- opts: fuzzy (base forms, then prefix matches, when nothing matches exactly), limit,
---       seen (records already returned, shared across candidate words)
+--       seen (records already returned, shared across candidate words), exact (literal keys only)
 function Dictionary:lookup(word, opts)
     opts = opts or {}
     local ok, err = self:open()
@@ -501,8 +503,10 @@ function Dictionary:lookup(word, opts)
     local ranked = {}
     for _, o in ipairs(ords) do
         local k = mdx:keyAt(o)
-        local rank = k == w and 0 or (k:lower() == lw and 1 or (bases[k] and 2 or 3))
-        ranked[#ranked + 1] = { o = o, rank = rank }
+        if not opts.exact or k == w then
+            local rank = k == w and 0 or (k:lower() == lw and 1 or (bases[k] and 2 or 3))
+            ranked[#ranked + 1] = { o = o, rank = rank }
+        end
     end
     table.sort(ranked, function(a, b)
         if a.rank ~= b.rank then return a.rank < b.rank end

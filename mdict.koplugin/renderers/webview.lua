@@ -19,12 +19,14 @@ local Document = require("renderers/document")
 
 local WebRenderer = {}
 WebRenderer.__index = WebRenderer
+local PROBE_DOCUMENT = "\0search probe"
 
 WebRenderer.MAX_SLOTS = 3
 WebRenderer.JOB_STEP = 0.02 -- seconds between the steps of a background job
 WebRenderer.CANCELLED = "cancelled"
 WebRenderer.LOAD_TIMEOUT = 8
 WebRenderer.OP_TIMEOUT = 8
+WebRenderer.PROBE_TIMEOUT = 5 -- the whole batch; unfinished dictionaries remain visible
 WebRenderer.CAPTURE_TIMEOUT = 6 -- more than the Java side waits (3 s): the page memory must outlive it
 
 local monotonic = require("mdict/clock")
@@ -91,6 +93,23 @@ function WebRenderer:_nextId()
     return self.next_id
 end
 
+-- Retire the slot object too, so a popup or a suspended job holding it sees the loss.
+function WebRenderer:_forgetSlot(slot, reason)
+    if not slot or self.slots[slot.id] ~= slot then return end
+    self.slots[slot.id] = nil
+    slot.key, slot.ready, slot.lost = nil, false, reason
+    for i = #self.events, 1, -1 do
+        if self.events[i].slot == slot.id then table.remove(self.events, i) end
+    end
+end
+
+function WebRenderer:_resetAndroidSlot(slot, err)
+    if self.bridge.android and err == "timeout" and self.slots[slot.id] == slot then
+        self:_forgetSlot(slot, err)
+        self.bridge:close(slot.id)
+    end
+end
+
 -- Handles one event; returns it when it is not a resource request.
 function WebRenderer:_dispatch(raw)
     local ok, ev = pcall(json.decode, raw)
@@ -102,7 +121,10 @@ function WebRenderer:_dispatch(raw)
         local slot = self.slots[ev.slot]
         local file
         local t0 = monotonic()
-        if slot and slot.dict_id then
+        if slot and slot.probe_resource then
+            local rok, res = pcall(slot.probe_resource, ev.path)
+            if rok then file = res else self:_log("warn", "resolve failed", ev.path, res) end
+        elseif slot and slot.dict_id then
             local rok, res = pcall(self.resolve, slot.dict_id, ev.path)
             if rok then file = res else self:_log("warn", "resolve failed", ev.path, res) end
         end
@@ -115,7 +137,11 @@ function WebRenderer:_dispatch(raw)
         end
         return nil
     end
-    if ev.ev == "error" then
+    if ev.ev == "slot_lost" then
+        self:_forgetSlot(self.slots[ev.slot], ev.msg)
+        self:_log("warn", "renderer lost", ev.msg)
+        return nil
+    elseif ev.ev == "error" then
         self:_log("warn", "renderer error", ev.msg)
     end
     return ev
@@ -154,7 +180,7 @@ end
 -- Time spent extracting resources does not count: the WebView waits for them, and an entry
 -- that needs hundreds of fonts not extracted yet (dictionaries that embed font subsets) took
 -- longer than the timeout on an e-reader, which then gave up on the WebView.
-function WebRenderer:_wait(pred, timeout)
+function WebRenderer:_wait(pred, timeout, slot)
     local deadline = monotonic() + timeout
     local job = self:_job()
     local function result(ev, err)
@@ -165,8 +191,9 @@ function WebRenderer:_wait(pred, timeout)
         local served = self.serving
         local e, fatal = self:_offer(raw, pred)
         deadline = deadline + (self.serving - served)
-        return e, fatal
+        return e, fatal or (slot and slot.lost)
     end
+    if slot and slot.lost then return result(nil, slot.lost) end
     local stored = self:_stored(pred)
     if stored then return result(stored) end
     while job and not job.sync do
@@ -181,6 +208,7 @@ function WebRenderer:_wait(pred, timeout)
         if ev or err then return result(ev, err) end
         if monotonic() >= deadline then return result(nil, "timeout") end
         coroutine.yield()
+        if slot and slot.lost then return result(nil, slot.lost) end
         stored = self:_stored(pred)
         if stored then return result(stored) end
     end
@@ -275,20 +303,25 @@ end
 --- Runs a pager op on a slot and returns its result table (or nil, err).
 function WebRenderer:op(slot_id, name, args, timeout)
     local id = self:_nextId()
+    local slot = self.slots[slot_id]
     self.bridge:call(slot_id, id, name, json.encode(args or {}))
     local ev, err = self:_wait(function(e)
         return e.ev == "done" and e.id == id or e.ev == "error" and e.slot == slot_id and e.id == id
-    end, timeout or self.op_timeout)
+    end, timeout or self.op_timeout, slot)
     if not ev then return nil, err end
+    if ev.ev == "error" then return nil, ev.msg end
     local r = ev.r
     if type(r) == "table" and r.error then return nil, r.error end
     if r == json.null then r = nil end
     return r
 end
 
--- How readily a slot is reused: the least recently used first, a slot holding a page
--- laid out ahead (a prefetched result) last.
-local function age(s) return s.used + (s.held and 1e9 or 0) end
+-- Keep the probe and its shared index files while an unused article slot can
+-- be recycled. A page prepared for a nearby result takes precedence.
+local function age(s)
+    if s.key == PROBE_DOCUMENT then return s.used + 5e8 end
+    return s.used + (s.held and 1e9 or 0)
+end
 
 -- Picks a slot for a document key: the one holding it, a free one, or the least recently used.
 -- Slots in `avoid` (ids) and slots another job is using are left alone.
@@ -298,7 +331,7 @@ function WebRenderer:_slotFor(key, avoid)
     local free, lru, any
     for id = 1, self.max_slots do
         local s = self.slots[id]
-        if not (s and s.job and s.job ~= job) and not (avoid and avoid[id]) then
+        if not (s and (s.probe_resource or s.job and s.job ~= job)) and not (avoid and avoid[id]) then
             if s and s.key == key then
                 s.used = self.clock
                 s.job = job
@@ -309,7 +342,7 @@ function WebRenderer:_slotFor(key, avoid)
             elseif not lru or age(s) < age(lru) then
                 lru = s
             end
-        elseif s and (not any or age(s) < age(any)) and not (s.job and s.job ~= job) then
+        elseif s and not s.probe_resource and (not any or age(s) < age(any)) and not (s.job and s.job ~= job) then
             any = s
         end
     end
@@ -322,12 +355,82 @@ function WebRenderer:_slotFor(key, avoid)
         if not s then return nil end
     end
     s.key, s.used, s.ready, s.held = key, self.clock, false, nil
-    s.job = job
+    s.job, s.dict_id = job, nil
     return s, false
 end
 
 -- Milliseconds since t0 (from monotonic()).
 local function ms(t0) return math.floor((monotonic() - t0) * 1000 + 0.5) end
+
+function WebRenderer:_sizeSlot(slot, w, h)
+    if slot.w == w and slot.h == h then return true end
+    local t = monotonic()
+    self.bridge:open(slot.id, w, h)
+    local ev, err = self:_wait(function(e) return e.ev == "opened" and e.slot == slot.id end, self.load_timeout, slot)
+    if not ev then
+        if slot.lost then return nil, err end
+        self:_resetAndroidSlot(slot, err)
+        self:_forgetSlot(slot, err)
+        return nil, "open: " .. tostring(err)
+    end
+    slot.w, slot.h = w, h
+    slot.trace.open = ms(t)
+    return true
+end
+
+function WebRenderer:_loadSlot(slot, base, html, cache_root, files)
+    local t = monotonic()
+    slot.ready = false
+    self.bridge:load(slot.id, base, html, cache_root, json.encode(files))
+    local ev, err = self:_wait(function(e) return e.ev == "loaded" and e.slot == slot.id end, self.load_timeout, slot)
+    if not ev then
+        if slot.lost then return nil, err end
+        self:_resetAndroidSlot(slot, err)
+        slot.key = nil
+        return nil, "load: " .. tostring(err)
+    end
+    slot.ready, slot.renew = true, nil
+    slot.renew_at = ev.renewIn and monotonic() + ev.renewIn / 1000
+    slot.trace.load = ms(t)
+    return true
+end
+
+--- Queries the indexes using an empty document. It borrows one existing slot,
+-- including on single-slot browsers. Each batch has its own resource URLs.
+function WebRenderer:probeSearch(html, files, books, resolve, cached_roots)
+    local slot, cached = self:_slotFor(PROBE_DOCUMENT)
+    if not slot then return nil, "no free slot" end
+    slot.trace = {}
+    local ok, err = self:_sizeSlot(slot, 32, 32)
+    if not ok then return nil, err end
+    -- This document never captures a page, so the Android capture-age limit
+    -- need not discard its warm search indexes.
+    if not cached or not slot.ready or slot.renew then
+        ok, err = self:_loadSlot(slot, "https://search-probe.mdict.local/", html, "", files)
+        if not ok then return nil, err end
+    end
+    local path = "__probe__/" .. self:_nextId() .. "/"
+    slot.probe_resource = function(resource)
+        if resource:sub(1, #path) ~= path then return end
+        local book, name = resource:sub(#path + 1):match("^(%d+)/([a-z][a-z0-9_%-]*)%.js$")
+        if book then return resolve(tonumber(book), name) end
+    end
+    local timeout = self.PROBE_TIMEOUT
+    local called, results, failure = pcall(self.op, self, slot.id, "probe", {
+        books = books, resourcePath = "/" .. path, timeoutMs = timeout * 1000,
+        cacheBytes = (self.bridge.kindle and 2 or 24) * 1024 * 1024,
+        cachedRoots = self.bridge.cached_probe_files and cached_roots or nil,
+        workers = self.bridge.cached_probe_files and 6 or nil,
+        exactPostings = self.bridge.exact_probe_postings,
+    }, timeout + 1)
+    slot.probe_resource = nil
+    if not called or failure then
+        self:_resetAndroidSlot(slot, failure)
+        slot.ready = false
+        return nil, called and failure or results
+    end
+    return results
+end
 
 --- Makes sure a slot of size w x h (device pixels) holds the document for this dictionary.
 -- doc: { dict_id, cache_root, stylesheets, fonts, user_css, lang, font_aliases }
@@ -337,44 +440,29 @@ function WebRenderer:document(doc, w, h, avoid)
     local t0 = monotonic()
     local html, key, files = Document.build(doc)
     key = doc.dict_id .. "\0" .. key
+    if doc.search then key = key .. "\0search" end
+    if doc.search_template then key = key .. "\0" .. doc.search_template end
     local slot, cached = self:_slotFor(key, avoid)
     if not slot then return nil, "no free slot" end
     slot.trace = { doc = 0 }
-    if not slot.w or slot.w ~= w or slot.h ~= h then
-        local t = monotonic()
-        self.bridge:open(slot.id, w, h)
-        local ev, err = self:_wait(function(e) return e.ev == "opened" and e.slot == slot.id end, self.load_timeout)
-        if not ev then
-            self.slots[slot.id] = nil
-            return nil, "open: " .. tostring(err)
-        end
-        slot.w, slot.h = w, h
-        slot.trace.open = ms(t)
-    end
+    local ok, err = self:_sizeSlot(slot, w, h)
+    if not ok then return nil, err end
     -- renew: the WebView asked for its document again, to load it into a new WebView. An old
     -- WebView is renewed too when it keeps one document, as a dictionary's links do.
     if slot.renew_at and monotonic() >= slot.renew_at then slot.renew = true end
-    if not (cached and slot.ready and not slot.renew) then
-        local t = monotonic()
+    -- HKOUP installs its submit handler on the launcher element. Only reuse
+    -- the document when setEntry can also reuse that same launcher.
+    if (doc.search == "hkoup" and not doc.search_template) or not (cached and slot.ready and not slot.renew) then
         slot.dict_id = doc.dict_id
-        slot.ready = false
-        local file_map = {}
-        for token, path in pairs(files) do file_map[token] = path end
-        self.bridge:load(slot.id, "https://" .. doc.dict_id .. ".mdict.local/", html, doc.cache_root,
-            json.encode(file_map))
-        local ev, err = self:_wait(function(e) return e.ev == "loaded" and e.slot == slot.id end, self.load_timeout)
-        if not ev then
-            slot.key = nil
-            return nil, "load: " .. tostring(err)
-        end
-        slot.ready, slot.renew = true, nil
-        slot.renew_at = ev.renewIn and monotonic() + ev.renewIn / 1000
-        slot.trace.load = ms(t)
+        ok, err = self:_loadSlot(slot, "https://" .. doc.dict_id .. ".mdict.local/", html, doc.cache_root, files)
+        if not ok then return nil, err end
     end
     -- the viewport must have the requested size before laying out an entry
     local t = monotonic()
     for _ = 1, 20 do
+        if slot.lost then return nil, slot.lost end
         local r = self:op(slot.id, "ping", {}, 2)
+        if slot.lost then return nil, slot.lost end
         -- whether the WebView has CSS round(), and :is() and :where() (see Manager.documentSheets)
         if r and type(r.round) == "boolean" then self.has_round = r.round end
         if r and type(r.selectors) == "boolean" then self.has_selectors = r.selectors end
@@ -389,15 +477,52 @@ function WebRenderer:document(doc, w, h, avoid)
     return nil, "viewport size mismatch"
 end
 
+local function skipped_scripts(renderer, entry)
+    local skip = entry.skip_scripts
+    if renderer.bridge.browser_major == 75 and entry.html and entry.html:find("data-mk-writing-source", 1, true) then
+        -- This viewport controller needs GoldenDict's article containers.
+        skip = { "native_vertical_viewport.js", unpack(skip or {}) }
+    end
+    return json.array(skip)
+end
+
+-- Load the selected row only after the export has finished matching. If the
+-- article cannot be loaded, the row remains usable as a link.
+function WebRenderer:_showInlineArticle(slot, result, scroll)
+    if not (result and type(result.inlineHref) == "string" and slot.inline_article) then return end
+    local ok, article = pcall(slot.inline_article, result.inlineHref)
+    if not ok then self:_log("warn", "inline article lookup failed", article) end
+    if not ok or not article then return end
+    local shown, err = self:op(slot.id, "inlineArticle", {
+        href = result.inlineHref,
+        html = article.html,
+        stylesheets = json.array(article.stylesheets),
+        roundSheets = article.round_sheets,
+        flatSheets = article.flat_sheets,
+        scroll = scroll,
+        writing = article.writing,
+        runScripts = article.run_scripts ~= false,
+        skipScripts = skipped_scripts(self, article),
+    })
+    if shown and shown.searchView then result.searchView = shown.searchView end
+    if err then
+        self:_log("warn", "could not show inline article", err)
+        self:_resetAndroidSlot(slot, err)
+    end
+end
+
 --- Lays out an entry. entry: { html, writing, pagination, anchor, zoom, eink, run_scripts, skip_scripts, clicks }
 -- writing: "auto", "horizontal" or "vertical"; pagination: "auto", "columns" or "slices";
 -- clicks: element paths from tap() to activate again (sections the reader opened).
 -- Returns { pages, vertical, mode, anchorPage, width, height } or nil, err.
 function WebRenderer:setEntry(slot, entry)
+    if slot.lost then return nil, slot.lost end
     local t0 = monotonic()
     local sent = wall_ms()
+    slot.inline_article = entry.inline_article
     local r, err = self:op(slot.id, "setEntry", {
         html = entry.html,
+        search = entry.search,
         writing = entry.writing or "auto",
         pagination = entry.pagination or "auto",
         clicks = json.array(entry.clicks),
@@ -405,8 +530,12 @@ function WebRenderer:setEntry(slot, entry)
         zoom = entry.zoom or 1,
         eink = entry.eink and true or false,
         runScripts = entry.run_scripts ~= false,
-        skipScripts = json.array(entry.skip_scripts),
+        skipScripts = skipped_scripts(self, entry),
     }, self.op_timeout)
+    if not r then self:_resetAndroidSlot(slot, err) end
+    local view = entry.search and entry.search.view
+    self:_showInlineArticle(slot, r, view and view.scroll)
+    if r and slot.lost then return nil, slot.lost end
     if r then slot.pages, slot.page = r.pages, nil end
     if slot.trace then
         slot.trace.entry = (slot.trace.entry or 0) + ms(t0)
@@ -422,6 +551,7 @@ end
 --- Shows page n (0-based) and draws it into ptr (w*h RGBA). Returns true or nil, err.
 -- Returns true or nil, err; with timings, a third result: { show, capture, wait, draw } in ms.
 function WebRenderer:renderPage(slot, n, ptr)
+    if slot.lost then return nil, slot.lost end
     local t0 = monotonic()
     local timing = {}
     if slot.page ~= n then
@@ -433,7 +563,7 @@ function WebRenderer:renderPage(slot, n, ptr)
     local t = monotonic()
     local id = self:_nextId()
     self.bridge:capture(slot.id, id, ptr, slot.w, slot.h)
-    local ev, err = self:_wait(function(e) return e.ev == "captured" and e.id == id end, self.capture_timeout)
+    local ev, err = self:_wait(function(e) return e.ev == "captured" and e.id == id end, self.capture_timeout, slot)
     if not ev then return nil, err end
     if not ev.ok then return nil, "capture failed" end
     if ev.renew then slot.renew = true end
@@ -469,6 +599,8 @@ function WebRenderer:pageOfAnchor(slot, id) return self:op(slot.id, "pageOfAncho
 -- link, the tap is on a link and is handled only when one of the entry's scripts takes it over.
 function WebRenderer:tap(slot, x, y, link)
     local r, err = self:op(slot.id, "tap", { x = x, y = y, link = link or nil })
+    self:_showInlineArticle(slot, r)
+    if r and slot.lost then return nil, slot.lost end
     if r and r.handled and not r.same and not r.jump then slot.pages, slot.page = r.pages, r.page end
     if r and r.ms then self:_log("dbg", "tap", json.encode(r.ms)) end
     return r, err

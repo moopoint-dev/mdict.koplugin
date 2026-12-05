@@ -106,6 +106,24 @@ function ReaderDictionary:showDict(word, results)
     self.shown = { word = word, results = results }
 end
 
+function ReaderDictionary:onLookupWord(word)
+    self:stardictLookup(word, self.enabled_dict_names, true)
+    return true
+end
+
+function ReaderDictionary:onShowDictionaryLookup()
+    local dialog = { input = "" }
+    function dialog:getInputText() return self.input end
+    dialog.buttons = {{ {
+        is_enter_default = true,
+        callback = function()
+            self:onLookupWord(dialog:getInputText())
+        end,
+    } }}
+    self.dictionary_lookup_dialog = dialog
+    return true
+end
+
 function ReaderDictionary:onHtmlDictionaryLinkTapped(dictionary, link)
     if not link.uri then return end
     local word

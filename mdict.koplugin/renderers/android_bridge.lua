@@ -10,6 +10,8 @@ local ffi = require("ffi")
 
 local Bridge = {}
 Bridge.__index = Bridge
+Bridge.cached_probe_files = true
+Bridge.exact_probe_postings = "batch"
 
 local CLASS = "org.koreader.mdict.HtmlRenderer"
 

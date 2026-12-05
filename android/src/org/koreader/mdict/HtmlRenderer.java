@@ -18,11 +18,13 @@ import android.view.Choreographer;
 import android.view.View;
 import android.view.ViewGroup;
 import android.webkit.JavascriptInterface;
+import android.webkit.RenderProcessGoneDetail;
 import android.webkit.WebResourceResponse;
 import android.webkit.WebSettings;
 import android.webkit.WebView;
 import android.webkit.WebViewClient;
 
+import org.json.JSONArray;
 import org.json.JSONObject;
 
 import java.io.ByteArrayInputStream;
@@ -39,6 +41,8 @@ import java.util.concurrent.ConcurrentHashMap;
 import java.util.concurrent.LinkedBlockingQueue;
 import java.util.concurrent.TimeUnit;
 import java.util.concurrent.atomic.AtomicInteger;
+import java.util.regex.Matcher;
+import java.util.regex.Pattern;
 
 /**
  * Offscreen WebView renderer driven from KOReader's Lua thread over JNI.
@@ -53,6 +57,7 @@ import java.util.concurrent.atomic.AtomicInteger;
  *   {"ev":"need","slot":s,"rid":n,"path":"..."} a resource is missing from the cache;
  *                                               answer with provide(rid, file)
  *   {"ev":"captured","slot":s,"id":n,"ok":b}    a page was drawn into the caller's buffer
+ *   {"ev":"slot_lost","slot":s,"msg":"..."}     Android discarded the slot's renderer
  *   {"ev":"error","slot":s,"msg":"..."}
  *
  * A slot is one WebView holding one pager document. Pages are drawn with
@@ -64,6 +69,9 @@ import java.util.concurrent.atomic.AtomicInteger;
 public final class HtmlRenderer {
     private static final String TAG = "MDictRenderer";
     private static final String HOST_SUFFIX = ".mdict.local";
+    private static final String PROBE_HOST = "search-probe.mdict.local";
+    private static final Pattern PROBE_ASSET = Pattern.compile("([1-9][0-9]{0,5})/([a-z][a-z0-9_-]*\\.js)");
+    private static final Pattern PROBE_POSTINGS = Pattern.compile("native-[0-9]+-[0-9]+\\.js");
     private static final int NEED_TIMEOUT_MS = 4000;
     // A capture draws once the WebView has drawn the pager's latest state: when its
     // visual state callback comes (two animation frames later where there is none), or
@@ -87,11 +95,36 @@ public final class HtmlRenderer {
             new ConcurrentHashMap<Integer, ArrayBlockingQueue<String>>();
     private final AtomicInteger nextRid = new AtomicInteger(1);
     private final Map<Integer, Slot> slots = new ConcurrentHashMap<Integer, Slot>();
+    private int loadSerial; // UI thread only
     // captures waiting for their animation frames, by id
     private final Map<Integer, Runnable> framed = new ConcurrentHashMap<Integer, Runnable>();
     // bitmaps shared by all slots, by size (pages of horizontal and of vertical entries
     // differ by the scroll bar): captures run one at a time on the UI thread (UI thread only)
     private final Map<Long, Bitmap> bitmaps = new HashMap<Long, Bitmap>();
+
+    /** An individual Equals probe's mounts for already extracted index files. */
+    private static final class ProbeFiles {
+        private final String prefix;
+        private final File[] roots;
+
+        ProbeFiles(String prefix, JSONArray dirs) {
+            this.prefix = prefix;
+            roots = new File[dirs.length()];
+            for (int i = 0; i < roots.length; i++) {
+                String dir = dirs.optString(i, "");
+                if (!dir.isEmpty()) roots[i] = new File(dir);
+            }
+        }
+
+        File find(String path) {
+            if (!path.startsWith(prefix)) return null;
+            Matcher asset = PROBE_ASSET.matcher(path.substring(prefix.length()));
+            if (!asset.matches()) return null;
+            int index = Integer.parseInt(asset.group(1)) - 1;
+            if (index >= roots.length || roots[index] == null) return null;
+            return new File(roots[index], asset.group(2));
+        }
+    }
 
     private final class Slot {
         final int id;
@@ -99,9 +132,11 @@ public final class HtmlRenderer {
         volatile String host = "";
         volatile File cacheRoot;
         volatile Map<String, File> files = new HashMap<String, File>();
+        volatile ProbeFiles probeFiles;
         final ConcurrentHashMap<Integer, String> args = new ConcurrentHashMap<Integer, String>();
         volatile boolean renew; // the next document gets a new WebView
         long born; // when the WebView was made (uptime, UI thread only)
+        int loading; // serial of the document whose load event is expected (UI thread only)
 
         Slot(int id) { this.id = id; }
     }
@@ -131,8 +166,13 @@ public final class HtmlRenderer {
     }
 
     private void emitError(int slot, Throwable t) {
+        emitError(slot, 0, t);
+    }
+
+    private void emitError(int slot, int id, Throwable t) {
         Log.e(TAG, "slot " + slot, t);
-        emit("{\"ev\":\"error\",\"slot\":" + slot + ",\"msg\":" + JSONObject.quote(String.valueOf(t)) + "}");
+        emit("{\"ev\":\"error\",\"slot\":" + slot + (id > 0 ? ",\"id\":" + id : "")
+                + ",\"msg\":" + JSONObject.quote(String.valueOf(t)) + "}");
     }
 
     /** Next event as UTF-8 JSON, or null after timeoutMs. */
@@ -192,6 +232,16 @@ public final class HtmlRenderer {
         v.layout(0, 0, width, height);
     }
 
+    private static void destroyView(WebView view, boolean stop) {
+        ViewGroup parent = (ViewGroup) view.getParent();
+        if (parent != null) parent.removeView(view);
+        try {
+            if (stop) view.stopLoading();
+        } finally {
+            view.destroy();
+        }
+    }
+
     /** Replaces the slot's WebView with a new one of the same size. (UI thread only) */
     private void replaceView(Slot s) {
         long t = SystemClock.uptimeMillis();
@@ -199,10 +249,8 @@ public final class HtmlRenderer {
         WebView old = s.view;
         ViewGroup.LayoutParams lp = old.getLayoutParams();
         int width = lp.width, height = lp.height;
-        ViewGroup parent = (ViewGroup) old.getParent();
-        if (parent != null) parent.removeView(old);
-        old.stopLoading();
-        old.destroy();
+        s.view = null;
+        destroyView(old, true);
         s.view = createView(s);
         activity.addContentView(s.view, new ViewGroup.LayoutParams(width, height));
         layout(s.view, width, height);
@@ -265,8 +313,14 @@ public final class HtmlRenderer {
                         }
                     }
                     s.files = map;
+                    s.probeFiles = null;
                     s.args.clear();
-                    s.view.loadDataWithBaseURL(base, doc, "text/html", "utf-8", null);
+                    // The old page can still get onPageFinished as a slot is reused. Wait
+                    // for the document itself to confirm that this particular load finished.
+                    s.loading = ++loadSerial;
+                    String ready = "<script>window.addEventListener('load',function(){KOBridge.loaded("
+                            + s.loading + ");});</script>";
+                    s.view.loadDataWithBaseURL(base, doc + ready, "text/html", "utf-8", null);
                 } catch (Throwable t) {
                     emitError(slot, t);
                 }
@@ -276,16 +330,33 @@ public final class HtmlRenderer {
 
     /** Runs window.MDict[op](id) with args (JSON); emits "done" when the pager answers. */
     public void call(final int slot, final int id, byte[] op, byte[] argsJson) {
-        final String name = str(op), args = str(argsJson);
+        final String name = str(op);
+        String args = str(argsJson);
         final Slot s = slots.get(slot);
-        if (s == null) { emitError(slot, new IllegalStateException("no such slot")); return; }
+        if (s == null) { emitError(slot, id, new IllegalStateException("no such slot")); return; }
+        if ("probe".equals(name) && PROBE_HOST.equals(s.host)) {
+            s.probeFiles = null;
+            try {
+                JSONObject data = new JSONObject(args);
+                Object roots = data.remove("cachedRoots");
+                if (roots instanceof JSONArray) {
+                    s.probeFiles = new ProbeFiles(data.getString("resourcePath"), (JSONArray) roots);
+                    args = data.toString();
+                }
+            } catch (Exception e) {
+                emitError(slot, id, e);
+                return;
+            }
+        }
         s.args.put(id, args == null ? "{}" : args);
         ui.post(new Runnable() {
             @Override public void run() {
                 try {
-                    s.view.evaluateJavascript("window.MDict&&MDict." + name + "(" + id + ")", null);
+                    if (slots.get(slot) == s) {
+                        s.view.evaluateJavascript("window.MDict&&MDict." + name + "(" + id + ")", null);
+                    }
                 } catch (Throwable t) {
-                    emitError(slot, t);
+                    emitError(slot, id, t);
                 }
             }
         });
@@ -297,7 +368,8 @@ public final class HtmlRenderer {
         ui.post(new Runnable() {
             @Override public void run() {
                 final Slot s = slots.get(slot);
-                if (s == null) { emitCaptured(slot, id, false, 0, 0, "none", false, ""); return; }
+                if (s == null || s.view == null) { emitCaptured(slot, id, false, 0, 0, "none", false, ""); return; }
+                final WebView view = s.view;
                 final long start = SystemClock.uptimeMillis();
                 final boolean[] fired = {false};
                 // for the log: when the UI thread got to it, and when the next vsync came
@@ -313,6 +385,11 @@ public final class HtmlRenderer {
                         if (fired[0]) return;
                         fired[0] = true;
                         framed.remove(id);
+                        // The Lua caller can have released dst after the renderer went away.
+                        if (slots.get(slot) != s || s.view != view) {
+                            emitCaptured(slot, id, false, 0, 0, "none", false, "");
+                            return;
+                        }
                         long t = SystemClock.uptimeMillis();
                         boolean ok = drawInto(s, dst, width, height);
                         long done = SystemClock.uptimeMillis();
@@ -329,14 +406,14 @@ public final class HtmlRenderer {
                 }
                 if (Build.VERSION.SDK_INT >= 23) {
                     final Draw onState = new Draw("state");
-                    s.view.postVisualStateCallback(id, new WebView.VisualStateCallback() {
+                    view.postVisualStateCallback(id, new WebView.VisualStateCallback() {
                         @Override public void onComplete(long requestId) { onState.run(); }
                     });
                 } else {
                     // no visual state callbacks: two animation frames instead (only here, as
                     // the WebView then draws those frames too)
                     framed.put(id, new Draw("frames"));
-                    s.view.evaluateJavascript("requestAnimationFrame(function(){requestAnimationFrame(function(){"
+                    view.evaluateJavascript("requestAnimationFrame(function(){requestAnimationFrame(function(){"
                             + "KOBridge.framed(" + id + ")})})", null);
                 }
                 ui.postDelayed(new Draw("timeout"), CAPTURE_WAIT_MS);
@@ -393,10 +470,7 @@ public final class HtmlRenderer {
                 Slot s = slots.remove(slot);
                 if (s == null) return;
                 try {
-                    ViewGroup parent = (ViewGroup) s.view.getParent();
-                    if (parent != null) parent.removeView(s.view);
-                    s.view.stopLoading();
-                    s.view.destroy();
+                    if (s.view != null) destroyView(s.view, true);
                 } catch (Throwable t) {
                     Log.e(TAG, "close", t);
                 }
@@ -519,6 +593,17 @@ public final class HtmlRenderer {
         private final Slot s;
         Bridge(Slot s) { this.s = s; }
 
+        @JavascriptInterface public void loaded(final int serial) {
+            ui.post(new Runnable() {
+                @Override public void run() {
+                    if (slots.get(s.id) != s || s.loading != serial) return;
+                    s.loading = 0;
+                    long renewIn = Math.max(0, RENEW_AGE_MS - (SystemClock.uptimeMillis() - s.born));
+                    emit("{\"ev\":\"loaded\",\"slot\":" + s.id + ",\"renewIn\":" + renewIn + "}");
+                }
+            });
+        }
+
         @JavascriptInterface public String arg(int id) {
             String a = s.args.remove(id);
             return a == null ? "{}" : a;
@@ -549,9 +634,21 @@ public final class HtmlRenderer {
         private final Slot s;
         Client(Slot s) { this.s = s; }
 
-        @Override public void onPageFinished(WebView view, String url) {
-            long renewIn = Math.max(0, RENEW_AGE_MS - (SystemClock.uptimeMillis() - s.born));
-            emit("{\"ev\":\"loaded\",\"slot\":" + s.id + ",\"renewIn\":" + renewIn + "}");
+        @Override public boolean onRenderProcessGone(WebView view, RenderProcessGoneDetail detail) {
+            // Android calls this for each view sharing the failed process. A replaced view
+            // may still receive the callback after it has already been destroyed.
+            if (view != s.view || !slots.remove(s.id, s)) return true;
+            s.view = null;
+            s.args.clear();
+            String reason = detail.didCrash() ? "Android WebView renderer crashed" : "Android WebView renderer was terminated";
+            Log.w(TAG, "slot " + s.id + " (" + s.host + "): " + reason + ", priority " + detail.rendererPriorityAtExit());
+            try {
+                destroyView(view, false);
+            } catch (Throwable t) {
+                Log.e(TAG, "destroying a lost WebView", t);
+            }
+            emit("{\"ev\":\"slot_lost\",\"slot\":" + s.id + ",\"msg\":" + JSONObject.quote(reason) + "}");
+            return true;
         }
 
         @Override public boolean shouldOverrideUrlLoading(WebView view, String url) {
@@ -586,11 +683,20 @@ public final class HtmlRenderer {
         } else {
             String rel = path.startsWith("/") ? path.substring(1) : path;
             if (rel.length() == 0 || rel.contains("..")) return empty();
-            file = new File(s.cacheRoot, rel);
-            if (!file.isFile()) file = request(s, rel);
+            ProbeFiles probe = s.probeFiles;
+            if (probe != null && PROBE_HOST.equals(host)) {
+                file = probe.find(path);
+            } else {
+                file = new File(s.cacheRoot, rel);
+            }
+            if (file == null || !file.isFile()) file = request(s, rel);
         }
         if (file == null || !file.isFile()) return empty();
-        InputStream in = new FileInputStream(file);
+        byte[] selected = null;
+        if (PROBE_HOST.equals(host) && PROBE_POSTINGS.matcher(file.getName()).matches()) {
+            selected = ProbePostings.read(file, uri.getRawQuery());
+        }
+        InputStream in = selected == null ? new FileInputStream(file) : new ByteArrayInputStream(selected);
         WebResourceResponse r = new WebResourceResponse(mimeOf(file.getName()), null, in);
         if (Build.VERSION.SDK_INT >= 21) {
             Map<String, String> h = new HashMap<String, String>();

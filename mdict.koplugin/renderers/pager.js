@@ -29,6 +29,7 @@
     H: 0,
     dpr: 1,
     mode: "columns",
+    search: null,
     slices: null, // slices mode: page start offsets along the reading axis, plus the extent
     loadedScripts: {},
     scripts: false, // a script of an entry ran in this document (its listeners stay)
@@ -535,6 +536,16 @@
 
   // Each marked stylesheet, rewritten, in place of its <link>, and the reader's override CSS
   // (once per document; started as the document loads). Resolves when they are all in.
+  function rewriteSheet(link) {
+    return fetch(link.href).then(function (r) { return r.ok ? r.text() : null; }).then(function (text) {
+      if (text === null || !link.parentNode) return;
+      var style = document.createElement("style");
+      style.textContent = absoluteRefs(rewriteCss(text, link.hasAttribute("data-mdict-round"),
+        link.hasAttribute("data-mdict-flat")), link.href);
+      link.parentNode.replaceChild(style, link);
+    }).catch(function () { /* the sheet stays as it was */ });
+  }
+
   var unroundedSheets = null;
   function unroundSheets() {
     if (unroundedSheets) return unroundedSheets;
@@ -544,15 +555,7 @@
     var links = marks.length ? Array.prototype.slice.call(document.querySelectorAll(marks.join(","))) : [];
     var own = el("mdict-user-css");
     if (own && !(HAS_ROUND && HAS_SELECTORS)) own.textContent = rewriteCss(own.textContent, true, true);
-    unroundedSheets = Promise.all(links.map(function (link) {
-      return fetch(link.href).then(function (r) { return r.ok ? r.text() : null; }).then(function (text) {
-        if (text === null || !link.parentNode) return;
-        var style = document.createElement("style");
-        style.textContent = absoluteRefs(rewriteCss(text, link.hasAttribute("data-mdict-round"),
-          link.hasAttribute("data-mdict-flat")), link.href);
-        link.parentNode.replaceChild(style, link);
-      }).catch(function () { /* the sheet stays as it was */ });
-    }));
+    unroundedSheets = Promise.all(links.map(rewriteSheet));
     return unroundedSheets;
   }
 
@@ -767,28 +770,56 @@
     ready.handlers = kept;
   }
 
-  // Runs the entry's scripts in document order. innerHTML does not execute
-  // them, so each one is re-created. External scripts run once per document.
+  function monokakidoSettingsReady() {
+    var books = window.monokakidoSettings;
+    if (!(books instanceof Map)) return;
+    var pending = Array.from(books.values(), function (book) { return book.ready; });
+    var sheet = document.head.querySelector('link[href$="/monokakido-settings.css"]');
+    if (sheet && !sheet.sheet) {
+      pending.push(new Promise(function (resolve) {
+        sheet.addEventListener("load", resolve, { once: true });
+        sheet.addEventListener("error", resolve, { once: true });
+      }));
+    }
+    // The reader settings use a two-second request for settings.ini.
+    return withTimeout(Promise.all(pending), 2200);
+  }
+
+  // Re-creates scripts in entry order. Monokakido settings use the script's
+  // previous sibling to find the article or About panel, on each lookup.
   function runScripts(container, opts) {
     var skip = Array.isArray(opts.skipScripts) ? opts.skipScripts : [];
     var scripts = Array.prototype.slice.call(container.querySelectorAll("script"));
     var chain = Promise.resolve();
-    var srcs = {}, any = false;
+    var srcs = {}, any = false, settings = false;
     scripts.forEach(function (old) {
       var src = old.getAttribute("src");
-      old.parentNode.removeChild(old);
-      if (!opts.runScripts) return;
+      var name = src && src.split(/[\\/]/).pop().split(/[?#]/)[0];
+      var run = opts.runScripts && skip.indexOf(name) < 0;
+      var inPlace = run && name === "monokakido-settings.js";
+      if (!inPlace) old.remove();
+      if (!run) return;
       if (src) {
-        var name = src.split(/[\\/]/).pop().split(/[?#]/)[0];
-        if (skip.indexOf(name) >= 0) return;
         srcs[src] = any = true;
-        if (state.loadedScripts[src]) return;
-        state.loadedScripts[src] = true;
+        if (inPlace) {
+          settings = true;
+        } else {
+          if (state.loadedScripts[src]) return;
+          state.loadedScripts[src] = true;
+        }
         state.scripts = true;
         chain = chain.then(function () {
           return withTimeout(new Promise(function (resolve) {
             var s = document.createElement("script");
-            s.src = src;
+            if (inPlace) {
+              if (!old.parentNode) return resolve();
+              for (var i = 0; i < old.attributes.length; i++) {
+                var attr = old.attributes[i];
+                s.setAttribute(attr.name, attr.value);
+              }
+            } else {
+              s.src = src;
+            }
             // it runs just before onload: its handlers are caught from now until then
             var onload = window.onload;
             ready.src = src;
@@ -798,9 +829,11 @@
                 ready.handlers.push({ type: "load", fn: window.onload, target: window, src: src });
                 window.onload = onload;
               }
+              if (inPlace) s.remove();
               resolve();
             };
-            document.head.appendChild(s);
+            if (inPlace) old.parentNode.replaceChild(s, old);
+            else document.head.appendChild(s);
           }), 1500).then(function () { ready.src = undefined; });
         });
       } else {
@@ -818,7 +851,10 @@
         });
       }
     });
-    return chain.then(function () { if (any) fireReady(srcs); });
+    return chain.then(function () {
+      if (any) fireReady(srcs);
+      if (settings) return monokakidoSettingsReady();
+    });
   }
 
   function loaded(img) {
@@ -1716,7 +1752,242 @@
     t.mark("layout");
   }
 
+  function searchResultsPane() {
+    var panes = el("mdict-zoom").querySelectorAll(".hkoup-word-sections, .mk-dynamic-list");
+    for (var i = 0; i < panes.length; i++) {
+      if (!panes[i].closest("[hidden], #mdict-inline-article") &&
+          (panes[i].classList.contains("mdict-inline-source") || shown(panes[i]))) return panes[i];
+    }
+    return null;
+  }
+
+  function searchPane() {
+    return el("mdict-inline-article") || searchResultsPane();
+  }
+
+  function searchBusy(zoom) {
+    if (zoom.querySelector('.mk-dynamic-list[aria-busy="true"], [data-hkoup-index]:not([hidden]) .hkoup-search-pending-row')) {
+      return true;
+    }
+    var batch = zoom.querySelector('[data-hkoup-index]:not([hidden]) [data-hkoup-batch-size]');
+    if (batch && !batch.querySelector("li")) return true;
+    var status = zoom.querySelector(".hkoup-search-status");
+    return status && (status.textContent === "Loading…" ||
+      (status.textContent === "1 result" && !searchResultsPane()));
+  }
+
+  function searchArticleHref(pane) {
+    if (!pane) return null;
+    var zoom = el("mdict-zoom");
+    var tab = zoom.querySelector('.hkoup-search > nav > [aria-selected="true"], .mk-search-tablist > [aria-selected="true"]');
+    var count = tab && tab.querySelector(".hkoup-search-tab-count, .mk-search-tab-count");
+    if (!count || count.textContent.trim() !== "1") return null;
+    var rows = Array.prototype.filter.call(pane.querySelectorAll(".hkoup-word-list li > a, a[data-result-key]"),
+      function (link) { return !link.closest("[hidden]"); });
+    var href = rows.length === 1 && rows[0].getAttribute("href");
+    return /^(entry|bword):\/\/[^#]+$/.test(href) ? href : null;
+  }
+
+  function removeInlineArticle(article) {
+    article.resultPane.classList.remove("mdict-inline-source");
+    if (playing && article.contains(playing.el)) {
+      playing = null;
+      drawPlayer();
+    }
+    article.remove();
+    el("mdict-inline-styles").remove();
+  }
+
+  function searchScroll(pane, offset) {
+    var vertical = pane.classList.contains("mdict-inline-vertical");
+    var axis = vertical ? "scrollLeft" : "scrollTop";
+    if (offset !== undefined) pane[axis] = vertical ? -offset : offset;
+    return vertical ? -pane[axis] : pane[axis];
+  }
+
+  function scrollInlineTo(pane, target) {
+    if (pane.id !== "mdict-inline-article" || !target || !pane.contains(target)) return false;
+    var bounds = boxOf(pane), dest = boxOf(target);
+    var delta = pane.classList.contains("mdict-inline-vertical") ? bounds.right - dest.right : dest.top - bounds.top;
+    var old = searchScroll(pane);
+    return searchScroll(pane, old + delta / (parseFloat(el("mdict-zoom").style.zoom) || 1)) !== old;
+  }
+
+  function sizeSearchPane(zoom, pane) {
+    if (!pane) return;
+    var height = Math.max(1, (state.H - boxOf(pane).top - 4) / (parseFloat(zoom.style.zoom) || 1));
+    pane.style.setProperty("max-height", height + "px", "important");
+    if (pane.id === "mdict-inline-article") {
+      if (pane.classList.contains("mdict-inline-vertical")) pane.firstElementChild.style.height = height + "px";
+      return;
+    }
+    var rail = pane.parentElement.querySelector(".hkoup-word-letters");
+    if (rail) {
+      // Measure the grid track in the rail's own zoomed coordinates.
+      var rowHeight = parseFloat(getComputedStyle(rail).gridTemplateRows);
+      if (rowHeight > 0) {
+        rail.style.setProperty("--mdict-rail-rows", Math.max(1, Math.min(rail.children.length, Math.floor(height / rowHeight))));
+      }
+      rail.style.maxHeight = height + "px";
+    }
+  }
+
+  async function settleSearch(zoom) {
+    var until = Date.now() + 4500;
+    while (searchBusy(zoom) && Date.now() < until) await sleep(25);
+    var pane = searchResultsPane();
+    var article = el("mdict-inline-article");
+    if (article && (article.resultPane !== pane || article.dataset.href !== searchArticleHref(pane))) {
+      removeInlineArticle(article);
+      article = null;
+    }
+    sizeSearchPane(zoom, article || pane);
+    if (!article && pane && pane.hasAttribute("data-hkoup-batch-size")) {
+      // Resizing the pane can mount rows in the export's ResizeObserver.
+      // Keep serving its requests before returning a page to KOReader.
+      await frame();
+      await frame();
+      while (searchBusy(zoom) && Date.now() < until) await sleep(25);
+    }
+    inkBackgrounds(zoom);
+    await frame();
+  }
+
+  async function openSearch(zoom, search, reused) {
+    if (search.kind === "monokakido") {
+      var command = zoom.querySelector("[data-mk-dynamic-command]");
+      var entry = zoom.querySelector("[data-mk-search-query], [data-mk-search-route]");
+      if (!window.monokakidoSearch || !(command || entry)) throw new Error("Monokakido search script did not load");
+      var view = search.view;
+      var stem = command ? command.getAttribute("data-mk-dynamic-command") : view && view.stem;
+      // The native popup owns the query. Some Android WebViews disable session storage.
+      try { history.replaceState(null, ""); } catch (e) { /* no history for this document */ }
+      if (stem) try {
+        // On Back the export uses its saved row count to rebuild the scrolled list.
+        if (!view || typeof view.scroll !== "number") {
+          sessionStorage.removeItem("monokakido-return:" + stem + "/:monokakido-search");
+        }
+        if (view) sessionStorage.setItem("monokakido-search:" + stem, JSON.stringify(view));
+      } catch (e) { /* restore the controls after mounting */ }
+      var base = new URL("monokakido-search/search.js", document.baseURI).href;
+      var ready = await window.monokakidoSearch.mount(base, { command: command, entry: entry,
+        body: command || entry, query: search.query, required: true });
+      if (!ready) throw new Error("Could not open Monokakido search results");
+      if (view) restoreMonokakidoControls(zoom, view);
+      return;
+    }
+    var root = zoom.querySelector("[data-hkoup-search-command]");
+    var form = root && root.querySelector("form");
+    var field = form && form.querySelector('input[type="search"]');
+    if (!field) throw new Error("Missing HKOUP search command");
+    if (reused) {
+      // A new query starts with Word (or the first tab with hits), as on a fresh launcher.
+      var wordTab = root.querySelector("nav > button");
+      if (wordTab && wordTab.getAttribute("aria-selected") !== "true") wordTab.click();
+    }
+    field.value = search.query || "";
+    if (!field.value) return;
+    if (form.dispatchEvent(new Event("submit", { bubbles: true, cancelable: true }))) {
+      throw new Error("HKOUP search script did not load");
+    }
+    await settleSearch(zoom);
+    var tabs = Array.prototype.slice.call(root.querySelectorAll("nav > button"));
+    var selected = tabs.find(function (tab) { return tab.getAttribute("aria-selected") === "true"; });
+    function hasHits(tab) {
+      var badge = tab && tab.querySelector(".hkoup-search-tab-count");
+      return badge && badge.textContent !== "0";
+    }
+    var first = !hasHits(selected) && tabs.find(hasHits);
+    var previous = search.view && tabs.find(function (tab) { return tab.value === search.view.tab; });
+    if (previous || first) (previous || first).click();
+  }
+
+  function restoreMonokakidoControls(zoom, view) {
+    var tab = zoom.querySelectorAll(".mk-search-tablist > button")[view.scope];
+    if (tab && tab.getAttribute("aria-selected") !== "true") tab.click();
+    var options = zoom.querySelectorAll("[data-mk-mode-option]:not([hidden])");
+    for (var i = 0; i < options.length; i++) {
+      var option = options[i];
+      if (option.getAttribute("data-mk-mode-option") === view.mode && option.getAttribute("aria-pressed") !== "true") {
+        option.click();
+        break;
+      }
+    }
+    var exactCase = zoom.querySelector(".mk-dynamic-pattern-case:not([hidden]) input");
+    if (exactCase && typeof view.exactCase === "boolean" && exactCase.checked !== view.exactCase) exactCase.click();
+  }
+
+  function searchView() {
+    var zoom = el("mdict-zoom"), pane = searchPane();
+    var panel = zoom.querySelector(".mk-dynamic-panel");
+    var scroll = pane ? searchScroll(pane) : 0;
+    if (panel) {
+      var buttons = Array.prototype.slice.call(panel.querySelectorAll(".mk-search-tablist > button"));
+      var scope = buttons.findIndex(function (button) { return button.getAttribute("aria-selected") === "true"; });
+      var exactCase = panel.querySelector('.mk-dynamic-pattern-case input');
+      return { stem: panel.parentElement.getAttribute("data-mk-dynamic-stem"), mode: panel.getAttribute("data-mode"),
+               scope: scope, exactCase: exactCase ? exactCase.checked : false, scroll: scroll };
+    }
+    var tab = zoom.querySelector('.hkoup-search nav > button[aria-selected="true"]');
+    return { tab: tab && tab.value, scroll: scroll };
+  }
+
+  function searchReply(result) {
+    result.searchView = searchView();
+    if (!el("mdict-inline-article")) result.inlineHref = searchArticleHref(searchResultsPane()) || undefined;
+    return result;
+  }
+
   var MDict = {};
+
+  MDict.inlineArticle = function (opId) {
+    var opts = arg(opId), pane = searchResultsPane();
+    if (!pane || searchArticleHref(pane) !== opts.href || el("mdict-inline-article")) return done(opId, {});
+    var article = document.createElement("mdict-article");
+    article.id = "mdict-inline-article";
+    article.dataset.href = opts.href;
+    article.resultPane = pane;
+    var body = document.createElement("mdict-article-body");
+    body.innerHTML = opts.html;
+    body.querySelectorAll(".mk-article-search").forEach(function (shortcut) { shortcut.remove(); });
+    article.appendChild(body);
+    var styles = document.createElement("mdict-article-styles");
+    styles.id = "mdict-inline-styles";
+    document.head.insertBefore(styles, el("mdict-pager-css"));
+    // Keep the article outside the export's search DOM. The search script owns
+    // its tabs and rows, including when it repaints after a match-mode change.
+    pane.classList.add("mdict-inline-source");
+    var zoom = el("mdict-zoom");
+    zoom.appendChild(article);
+    (async function () {
+      var sheets = opts.stylesheets.map(function (href) {
+        var link = document.createElement("link");
+        link.rel = "stylesheet";
+        link.href = href;
+        var round = (opts.roundSheets || {})[href], flat = (opts.flatSheets || {})[href];
+        if (round) link.setAttribute("data-mdict-round", "");
+        if (flat) link.setAttribute("data-mdict-flat", "");
+        var ready = loaded(link);
+        styles.appendChild(link);
+        return round || flat ? rewriteSheet(link) : ready;
+      });
+      await withTimeout(Promise.all(sheets), 1500);
+      if (!HAS_ROUND || !HAS_SELECTORS) unroundStyles(body);
+      await withTimeout(runScripts(body, opts), 2500);
+      fixFonts(body);
+      if (opts.writing === "vertical" || (opts.writing !== "horizontal" && detectVertical(body))) {
+        article.classList.add("mdict-inline-vertical");
+      }
+      sizeSearchPane(zoom, article);
+      inkBackgrounds(zoom);
+      if (opts.scroll) searchScroll(article, opts.scroll);
+      await Promise.all([fontsLoaded(body, 1000), shownWithPictures(1000)]);
+      done(opId, { searchView: searchView() });
+    })().catch(function (e) {
+      if (article.isConnected) removeInlineArticle(article);
+      fail(opId, e);
+    });
+  };
 
   MDict.setEntry = function (opId) {
     // (wall clock, for the log: how long the op waited before the page ran it)
@@ -1732,8 +2003,12 @@
       measureViewport();
       var body = document.body;
       var zoom = el("mdict-zoom");
+      var reused = opts.search && opts.search.kind === "hkoup" && state.hkoupHtml === opts.html;
+      state.hkoupHtml = null;
       body.classList.remove("mdict-vertical", "mdict-slices");
       body.classList.toggle("mdict-eink", !!opts.eink);
+      state.search = opts.search || null;
+      body.classList.toggle("mdict-search", !!state.search);
       state.mode = "columns";
       state.slices = null;
       content().style.transform = "";
@@ -1741,14 +2016,38 @@
       zoom.style.zoom = String(opts.zoom || 1);
       state.rectScale = boxesZoomed() ? (opts.zoom || 1) : 1;
       document.documentElement.style.setProperty("--mdict-gutter", GUTTER * (opts.zoom || 1) + "px");
-      zoom.innerHTML = opts.html || "";
+      var inline = el("mdict-inline-article");
+      if (inline) removeInlineArticle(inline);
+      if (!reused) zoom.innerHTML = opts.html || "";
+      // KOReader provides the query field. The settings script can mount a second search
+      // runtime inside an article shortcut, so discard those shortcuts before running it.
+      zoom.querySelectorAll(".mk-article-search").forEach(function (shortcut) { shortcut.remove(); });
       if (!HAS_ROUND || !HAS_SELECTORS) unroundStyles(zoom);
       state.overlays = [];
       playing = null;
       drawPlayer();
       t.mark("html");
-      await runScripts(zoom, opts);
+      if (!reused) await runScripts(zoom, opts);
       t.mark("scripts");
+      if (state.search) {
+        await openSearch(zoom, state.search, reused);
+        if (state.search.kind === "hkoup") state.hkoupHtml = opts.html;
+        // Monokakido inserts its search stylesheet when the panel is mounted.
+        if (!HAS_ROUND || !HAS_SELECTORS) unroundStyles(zoom);
+        await settleSearch(zoom);
+        var pane = searchPane();
+        if (pane && state.search.view && state.search.view.scroll) {
+          pane.scrollTop = state.search.view.scroll;
+          await frame();
+          await settleSearch(zoom);
+        }
+        state.page = 0;
+        state.pages = 1;
+        state.vertical = false;
+        state.pictured = -1;
+        return done(opId, searchReply({ pages: 1, mode: "search", scripts: true, ms: t.done(),
+            width: Math.round(state.W * state.dpr), height: Math.round(state.H * state.dpr) }));
+      }
       // sections the reader opened before (the entry is laid out again after a nested lookup)
       var clicks = opts.clicks || [];
       for (var i = 0; i < clicks.length; i++) {
@@ -1856,6 +2155,8 @@
     (async function () {
       var t = timer(), added = [];
       var w = watch(added);
+      var pane = state.search && searchPane();
+      var previousScroll = pane && searchScroll(pane);
       var tapJump = jump = {};
       var sounds = played = [];
       // a sound a script of the entry played goes with the result
@@ -1883,6 +2184,12 @@
       var focused = document.activeElement;
       if (focused && focused !== document.body && focused.blur) focused.blur();
       var to = tapJump.target && tapJump.target.isConnected ? tapJump.target : null;
+      var scrolled = pane && to && scrollInlineTo(pane, to);
+      if (state.search && (changed || scrolled || pane && searchScroll(pane) !== previousScroll)) {
+        if (target.closest("#mdict-inline-article")) markOverlays(added);
+        await settleSearch(zoom);
+        return reply(searchReply({ handled: true, pages: 1, page: 0, mode: "search", ms: t.done() }));
+      }
       if (!changed && to && !inOverlay) {
         // a button that jumps to a section: the same pages, another one shown
         var jp = pageOfElement(to);
@@ -1916,6 +2223,23 @@
     })().catch(function (e) { fail(opId, e); });
   };
 
+  MDict.scrollSearch = function (opId) {
+    var direction = arg(opId).direction;
+    var pane = state.search && searchPane();
+    if (!pane) return done(opId, { handled: false });
+    var previous = searchScroll(pane);
+    var extent = pane.classList.contains("mdict-inline-vertical") ? pane.clientWidth : pane.clientHeight;
+    if (searchScroll(pane, previous + direction * Math.max(1, extent - 24)) === previous) {
+      return done(opId, { handled: false });
+    }
+    (async function () {
+      await frame(); // the export can mount another batch on scroll
+      await settleSearch(el("mdict-zoom"));
+      if (pane.id === "mdict-inline-article") await shownWithPictures(1000);
+      done(opId, { handled: true, pages: 1, page: 0, mode: "search", searchView: searchView() });
+    })().catch(function (e) { fail(opId, e); });
+  };
+
   // The boxes a tap on a link can hit: its line boxes, and the boxes of pictures
   // and blocks inside it, which can be much taller than its line.
   function linkRects(a) {
@@ -1940,9 +2264,17 @@
       var a = anchors[i];
       if (!isRealLink(a) || !shown(a)) continue; // script links are taps
       var rects = linkRects(a), text = null;
+      var pane = state.search && a.closest(".hkoup-word-sections, .mk-dynamic-list, .hkoup-word-letters, #mdict-inline-article");
+      var bounds = pane && boxOf(pane);
       for (var j = 0; j < rects.length; j++) {
-        if (!visible(rects[j])) continue;
-        var d = toDevice(rects[j]);
+        var r = rects[j];
+        if (bounds) {
+          var left = Math.max(r.left, bounds.left), top = Math.max(r.top, bounds.top);
+          var right = Math.min(r.right, bounds.right), bottom = Math.min(r.bottom, bounds.bottom);
+          r = { left: left, top: top, right: right, bottom: bottom, width: right - left, height: bottom - top };
+        }
+        if (!visible(r)) continue;
+        var d = toDevice(r);
         d.uri = a.getAttribute("href");
         d.text = text === null ? (text = linkText(a)) : text;
         out.push(d);
@@ -2147,7 +2479,12 @@
   };
 
   MDict.pageOfAnchor = function (opId) {
-    done(opId, { page: pageOfElement(findAnchor(arg(opId).id)) });
+    var anchor = findAnchor(arg(opId).id);
+    var pane = state.search && searchPane();
+    if (pane && scrollInlineTo(pane, anchor)) {
+      return done(opId, { scrolled: true, pages: 1, page: 0, searchView: searchView() });
+    }
+    done(opId, { page: pageOfElement(anchor) });
   };
 
   // The progress of the sound of the player drawn playing: { playing, pos, dur } (milliseconds).
@@ -2176,6 +2513,7 @@
   // Focus and hash changes could scroll the pager; pages are placed by transform only.
   document.addEventListener("scroll", function (e) {
     var t = e.target === document ? document.scrollingElement : e.target;
+    if (state.search && t && el("mdict-zoom").contains(t)) return;
     if (t && (t.scrollTop || t.scrollLeft)) {
       t.scrollTop = 0;
       t.scrollLeft = 0;

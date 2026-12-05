@@ -366,6 +366,10 @@ function Document.build(opts)
     if opts.user_css and opts.user_css ~= "" then
         parts[#parts + 1] = "<style id=\"mdict-user-css\">\n" .. opts.user_css:gsub("</", "<\\/") .. "\n</style>"
     end
+    if opts.search then
+        -- Older Android WebViews can parse the export scripts but lack some browser APIs.
+        parts[#parts + 1] = "<script>\n" .. asset(dir, "kindle-search/polyfills.js") .. "\n</script>"
+    end
     parts[#parts + 1] = "<script>\n" .. asset(dir, "pager.js") .. "\n</script>"
     -- The pager's boxes are elements of their own, not divs: a dictionary's div rules
     -- (Encarta makes every div inline) must not reach them.

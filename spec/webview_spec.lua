@@ -5,12 +5,15 @@ local WebRenderer = require("renderers/webview")
 -- A scripted bridge: answers ops like the pager would, and asks for one resource during setEntry.
 -- With b.lag = n, each event shows up only after n more polls (an answer that takes a while).
 local function fake_bridge()
-    local b = { queue = {}, provided = {}, calls = {}, polls = 0 }
+    local b = { queue = {}, provided = {}, calls = {}, polls = 0, loads = 0 }
     local function push(ev) b.queue[#b.queue + 1] = { raw = json.encode(ev), ready = b.polls + (b.lag or 0) } end
     -- (as the Android bridge's, a session passes on two results)
     function b.session(_, fn) local r1, r2 = fn(); return r1, r2 end
     function b.open(_, slot) push({ ev = "opened", slot = slot }) end
-    function b.load(_, slot, base) b.base = base; push({ ev = "loaded", slot = slot, renewIn = b.renew_in }) end
+    function b.load(_, slot, base)
+        b.base, b.loads = base, b.loads + 1
+        push({ ev = "loaded", slot = slot, renewIn = b.renew_in })
+    end
     function b.call(_, slot, id, op, args)
         b.calls[#b.calls + 1] = op
         local a = json.decode(args)
@@ -24,6 +27,8 @@ local function fake_bridge()
             b.pending = { slot = slot, id = id, html = a.html }
         elseif op == "showPage" then
             push({ ev = "done", slot = slot, id = id, r = { page = a.page } })
+        elseif op == "probe" then
+            push({ ev = "done", slot = slot, id = id, r = {} })
         else
             push({ ev = "done", slot = slot, id = id, r = { error = "unknown op" } })
         end
@@ -48,6 +53,60 @@ local function fake_bridge()
     function b.closeAll() end
     return b
 end
+
+describe("search probe reuse", function()
+    it("keeps the index document while article documents use the other slot", function()
+        local bridge = fake_bridge()
+        bridge.renew_in = -1 -- the probe does not capture, even after the capture age limit
+        local renderer = WebRenderer.new{ bridge = bridge, max_slots = 2 }
+        local function probe()
+            return renderer:probeSearch("<!doctype html>", {}, {}, function() end)
+        end
+        assert.truthy(probe())
+        bridge.renew_in = nil
+        for _, id in ipairs({ "first", "second" }) do
+            assert.truthy(renderer:document({ dict_id = id, cache_root = "/c" }, 1150, 1100))
+        end
+        assert.truthy(probe())
+        assert.equal("https://second.mdict.local/", bridge.base)
+    end)
+
+    it("reuses both hit and miss answers after another query and retries an unknown answer", function()
+        local Probe = require("renderers/search_probe")
+        local probe_count = 0
+        local renderer = { probeSearch = function(_, _, _, books)
+            probe_count = probe_count + 1
+            if books[1].query == "unknown" then return {} end
+            return { ["1"] = books[1].query == "hit" }
+        end }
+        local dict = { id = "test", search_probe_plan = { matcher = "test", asset_version = 1 } }
+        local function probe(query)
+            return Probe.run(renderer, {{ dict = dict, search = { query = query, kind = "monokakido" } }}).test
+        end
+        assert.is_false(probe("miss"))
+        assert.is_true(probe("hit"))
+        assert.is_false(probe("miss"))
+        assert.is_true(probe("hit"))
+        assert.equal(2, probe_count)
+        assert.is_nil(probe("unknown"))
+        assert.is_nil(probe("unknown"))
+        assert.equal(4, probe_count)
+    end)
+end)
+
+describe("HKOUP launchers", function()
+    it("keeps the document for the same launcher and reloads when the launcher changes", function()
+        local bridge = fake_bridge()
+        local renderer = WebRenderer.new{ bridge = bridge, max_slots = 1 }
+        local doc = { dict_id = "test", cache_root = "/c", search = "hkoup", search_template = "initial" }
+        assert.truthy(renderer:document(doc, 1150, 1100))
+        assert.truthy(renderer:document(doc, 1150, 1100))
+        assert.equal(1, bridge.loads)
+        doc.search_template = "new"
+        assert.truthy(renderer:document(doc, 1150, 1100))
+        assert.equal(2, bridge.loads)
+    end)
+end)
 
 describe("webview renderer", function()
     it("loads a document, serves resources and renders pages", function()
@@ -84,6 +143,47 @@ describe("webview renderer", function()
         assert(wr:document({ dict_id = "dict1", cache_root = "/cache/dict1", stylesheets = {} }, 1150, 1100))
         assert.is_false(wr.has_round)
         assert.is_true(wr.has_selectors)
+    end)
+
+    it("fails a lost WebView's operation and opens a fresh slot on the next lookup", function()
+        local bridge = fake_bridge()
+        bridge.op_timeout = 0.01
+        local wr = WebRenderer.new({ bridge = bridge, max_slots = 1 })
+        local doc = { dict_id = "a", cache_root = "/c" }
+        local slot = assert(wr:document(doc, 1150, 1100))
+        local call = bridge.call
+        bridge.call = function(_, id)
+            bridge.queue[#bridge.queue + 1] = { ready = 0, raw = json.encode({
+                ev = "slot_lost", slot = id, msg = "Android WebView renderer crashed",
+            }) }
+        end
+        local result, err = wr:setEntry(slot, { html = "<p>genuine</p>" })
+        assert.is_nil(result)
+        assert.equal("Android WebView renderer crashed", err)
+        assert.is_nil(slot.key)
+        bridge.call = call
+        local fresh = assert(wr:document(doc, 1150, 1100))
+        assert.are_not.equal(slot, fresh)
+        assert.truthy(wr:setEntry(fresh, { html = "<p>other</p>" }))
+    end)
+
+    it("releases a timed-out Android entry's slot before another lookup", function()
+        local bridge = fake_bridge()
+        bridge.android, bridge.op_timeout = true, 0.01
+        local closed
+        function bridge:close(id) closed = id end
+        local wr = WebRenderer.new({ bridge = bridge, max_slots = 1 })
+        local doc = { dict_id = "a", cache_root = "/c" }
+        local slot = assert(wr:document(doc, 1150, 1100))
+        local call = bridge.call
+        bridge.call = function() end
+        local result, err = wr:setEntry(slot, { html = "<p>genuine</p>" })
+        assert.is_nil(result)
+        assert.equal("timeout", err)
+        assert.equal(slot.id, closed)
+        assert.is_nil(slot.key)
+        bridge.call = call
+        assert.are_not.equal(slot, assert(wr:document(doc, 1150, 1100)))
     end)
 
     it("reuses a loaded document for the same dictionary", function()

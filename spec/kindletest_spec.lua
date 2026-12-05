@@ -63,6 +63,30 @@ describe("Kindle browser test", function()
         assert.same({}, Test.problems({ is_kindle = true, shim = Test.root .. "/plugin/kindle/kindle_shim.so" }))
     end)
 
+    it("offers native dictionary search on a ready Kindle without starting the browser", function()
+        Test.root = ready_kindle()
+        local Manager = require("renderers/manager")
+        local KB = require("renderers/kindle_browser")
+        local previous_root = KB.root
+        local device = package.loaded.device
+        KB.root = Test.root
+        package.loaded.device = { isKindle = function() return true end }
+        local ok, err = pcall(function()
+            assert.is_true(Manager.searchAvailable({}))
+            assert.is_nil(Manager.renderer)
+            assert.is_false(Manager.searchAvailable({ settings = { kindle_browser = false } }))
+            assert.is_false(Manager.searchAvailable({ settings = { renderer = "mupdf" } }))
+            proc(Test.root, 410, "kindle_browser")
+            assert.is_false(Manager.searchAvailable({}))
+            os.remove(Test.root .. "/proc/410/stat")
+            write(Test.root, "/proc/meminfo", "MemAvailable:  71680 kB\n")
+            assert.is_false(Manager.searchAvailable({}))
+        end)
+        KB.root = previous_root
+        package.loaded.device = device
+        assert(ok, err)
+    end)
+
     it("says what is in the way", function()
         Test.root = helper.tmpdir("kindle-bare")
         write(Test.root, "/proc/meminfo", "MemAvailable:  40960 kB\n")

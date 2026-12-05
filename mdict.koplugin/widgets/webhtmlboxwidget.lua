@@ -27,6 +27,8 @@ local WebHtmlBoxWidget = HtmlBoxWidget:extend{
 
 function WebHtmlBoxWidget:init()
     HtmlBoxWidget.init(self)
+    -- Android can retain one more recently shown page alongside the one drawn ahead.
+    if self.renderer.bridge.android then self.page_cache_size = 4 end
     self.page_cache = {}
     self.page_order = {}
     self.page_stale = {}
@@ -73,7 +75,8 @@ function WebHtmlBoxWidget:_layout()
     self.slot, self.slot_key = slot, slot.key
     self.page_count = math.max(1, info.pages or 1)
     self.vertical = info.vertical and true or false
-    self.mode = info.mode -- "columns" or "slices"
+    self.mode = info.mode -- "columns", "slices", or "search"
+    if info.searchView and self.entry.search then self.entry.search.view = info.searchView end
     self.anchor_page = info.anchorPage and info.anchorPage >= 0 and info.anchorPage + 1 or nil
     self.scripts = info.scripts -- the entry's scripts may want taps on links
     return true
@@ -129,10 +132,15 @@ function WebHtmlBoxWidget:_pageBb(n)
         if self.grey_pages then
             target = Blitbuffer.new(self.dimen.w, self.dimen.h, Blitbuffer.TYPE_BBRGB32)
         end
-        ok, err, timing = self.renderer:renderPage(self.slot, n - 1, target.data)
+        local called
+        called, ok, err, timing = pcall(self.renderer.renderPage, self.renderer, self.slot, n - 1, target.data)
         if target ~= bb then
-            if ok then bb:blitFrom(target, 0, 0, 0, 0, self.dimen.w, self.dimen.h) end
+            if called and ok then bb:blitFrom(target, 0, 0, 0, 0, self.dimen.w, self.dimen.h) end
             target:free()
+        end
+        if not called then
+            if not cached then bb:free() end
+            error(ok, 0)
         end
     end
     -- a page laid out ahead gets its links now (in the background job); a shown one just after
@@ -184,9 +192,12 @@ function WebHtmlBoxWidget:_render()
         end
     end
     -- render the next page (in the way the reader turns) while the reader looks at this one
+    local nxt = n + (self.turn_step or 1)
     local function next_page()
-        local nxt = self.page_number + (self.turn_step or 1)
-        if not self.freed and nxt >= 1 and nxt <= self.page_count and (not self.page_cache[nxt] or self.page_stale[nxt])
+        -- A turn can finish this job itself. In that case draw the page this job was
+        -- scheduled for, before _pageBb checks the cache again.
+        if not self.freed and (self.page_number == n or self.page_number == nxt)
+                and nxt >= 1 and nxt <= self.page_count and (not self.page_cache[nxt] or self.page_stale[nxt])
                 and self.slot and self.slot.owner == self then
             self:_pageBb(nxt)
         end
@@ -196,10 +207,12 @@ function WebHtmlBoxWidget:_render()
         -- WebView had drawn it is drawn again first
         if not (self.page_job and not self.page_job.done) then
             local stale, shown = self.page_stale[n], self.bb
+            local delay = stale and 0.5 or 0.3
+            if not stale and self.renderer.bridge.android and nxt >= 1 and nxt <= self.page_count then delay = 0.1 end
             local job
             job = self.renderer:startJob(function()
                 if stale then return self:_redraw(n) end
-                self:_readLinks(n)
+                if self.page_number == n then self:_readLinks(n) end
                 next_page()
             end, function()
                 if self.page_job == job then self.page_job = nil end
@@ -211,7 +224,7 @@ function WebHtmlBoxWidget:_render()
                     self:_render()
                     UIManager:setDirty(self.dialog, function() return "partial", self.dimen end)
                 end)
-            end, stale and 0.5 or 0.3)
+            end, delay)
             self.page_job = job
         end
     elseif not self._prefetch then
@@ -354,6 +367,9 @@ function WebHtmlBoxWidget:onTapText(arg, ges)
         logger.info("MDict: tap outside the entry at", ges.pos.x, ges.pos.y)
         return
     end
+    -- Search controls can open a menu over result links. Give the visible control
+    -- the tap before considering the link ranges beneath it.
+    if self.mode == "search" and self:_tapEntry(pos) then return true end
     if not G_reader_settings:isFalse("tap_to_follow_links") then
         local link, away = self:getLinkByPosition(pos)
         -- (for reports of taps that missed: where it was, and what the page's links are; taps
@@ -376,6 +392,7 @@ function WebHtmlBoxWidget:onTapText(arg, ges)
                 -- a script of the entry may take the link over (a button that also opens its section)
                 if self.scripts and self:_tapEntry(pos, true) then return true end
                 local r = self:_ensure() and self.renderer:pageOfAnchor(self.slot, anchor)
+                if r and r.scrolled then return self:_showEntryChange(r) end
                 if r and r.page and r.page >= 0 and self.on_page_jump then
                     self.on_page_jump(r.page + 1)
                 end
@@ -389,7 +406,7 @@ function WebHtmlBoxWidget:onTapText(arg, ges)
             end
         end
     end
-    return self:_tapEntry(pos)
+    if self.mode ~= "search" then return self:_tapEntry(pos) end
 end
 
 -- A tap on something interactive in the entry (an expandable section): the
@@ -428,6 +445,17 @@ function WebHtmlBoxWidget:_tapEntry(pos, link)
         self.entry.clicks = self.entry.clicks or {}
         table.insert(self.entry.clicks, res.path)
     end
+    return self:_showEntryChange(res)
+end
+
+function WebHtmlBoxWidget:scrollSearch(direction)
+    if not self:_ensure() then return end
+    local res = self.renderer:op(self.slot.id, "scrollSearch", { direction = direction })
+    if res and res.handled then return self:_showEntryChange(res) end
+end
+
+function WebHtmlBoxWidget:_showEntryChange(res)
+    if res.searchView and self.entry.search then self.entry.search.view = res.searchView end
     self:_dropPages()
     self.page_count = math.max(1, res.pages or 1)
     self.anchor_page = nil

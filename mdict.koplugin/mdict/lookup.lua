@@ -11,6 +11,7 @@ These two, and a `word` taken from the entry's markup, are made when first read.
 
 local Html = require("mdict/html")
 local Monokakido = require("mdict/monokakido")
+local Search = require("mdict/search")
 
 local Lookup = {}
 
@@ -80,7 +81,7 @@ end
 --- True for keys that are internal identifiers rather than words (e.g. "EXPORT:83:49022",
 -- or link targets named by a hash such as "LINKe578507222d7199d1963...").
 function Lookup.isInternalKey(key)
-    return key:find("^[%u%d_]+:[%w_]+:") ~= nil or key:find("^%d+$") ~= nil
+    return key:find("^[%u%d_]+:[%w_]+:") ~= nil or key:find("^%d+$") ~= nil or key:find("^HKOUPLINK%-") ~= nil
         or (key:find("%x%x%x%x%x%x%x%x%x%x%x%x%x%x%x%x") ~= nil and not key:find("%s"))
 end
 
@@ -264,6 +265,7 @@ function Lookup.trimRepeats(entries)
 end
 
 local function make_result(d, entry, word, panel)
+    local search = not panel and Search.of(entry) or nil
     local html
     local function entry_html()
         if not html then
@@ -279,12 +281,16 @@ local function make_result(d, entry, word, panel)
     end
     return lazy({
         dict = d.title,
-        word = word,
+        word = search and search.query or word,
         is_html = true,
         dictionary_resource_directory = d.res_dir,
-        mdict = lazy({ id = d.id, anchor = entry.anchor, key = entry.key, fuzzy = entry.fuzzy }, { html = entry_html }),
+        mdict = lazy({ id = d.id, anchor = entry.anchor, key = entry.key, fuzzy = entry.fuzzy, search = search },
+            { html = entry_html }),
     }, {
-        definition = function() return Html.stripScripts(entry_html()) end,
+        definition = function()
+            if search then return require("gettext")("These search results require MDict's browser renderer.") end
+            return Html.stripScripts(entry_html())
+        end,
         word = function() return Lookup.headwordOf(entry_html()) or entry.lookup_word end,
     })
 end
@@ -301,39 +307,60 @@ local function tab_result(d, entry, word)
 end
 
 --- Runs the lookups. dicts: Dictionary objects in display order; words: candidate words.
--- opts: fuzzy, display_word (shown instead of internal keys), tick (called after each
--- dictionary, e.g. to show KOReader's lookup message once it is due).
--- Returns results, and a list of { dict, state } for dictionaries that could not answer.
+-- opts: fuzzy, display_word (shown instead of internal keys), search (a native input
+-- submission), probe (checks search launchers), tick (called between dictionaries).
+-- Returns results, a list of { dict, state } for dictionaries that could not answer,
+-- and the dictionaries that still use MDX keys for this lookup.
 function Lookup.run(dicts, words, opts)
     opts = opts or {}
-    local results, problems = {}, {}
+    local results, problems, keyed, launchers = {}, {}, {}, {}
     for i, d in ipairs(dicts) do
         if opts.tick and i > 1 then opts.tick() end
         local seen, found = {}, {}
         local failed
-        for _, w in ipairs(words) do
-            local entries, err = d:lookup(w, { fuzzy = opts.fuzzy, seen = seen })
-            if not entries then
-                failed = err
-                break
+        local launcher = opts.search and Search.launch(d, opts.search)
+        if launcher then
+            local result = make_result(d, launcher)
+            results[#results + 1] = result
+            launchers[#launchers + 1] = { dict = d, search = launcher.search, record = launcher.record }
+        else
+            keyed[#keyed + 1] = d
+            for _, w in ipairs(words) do
+                local entries, err = d:lookup(w, { fuzzy = opts.fuzzy, seen = seen })
+                if not entries then
+                    failed = err
+                    break
+                end
+                for _, e in ipairs(entries) do
+                    e.lookup_word = w
+                    found[#found + 1] = e
+                end
             end
-            for _, e in ipairs(entries) do
-                e.lookup_word = w
-                found[#found + 1] = e
-            end
-        end
-        for _, e in ipairs(Lookup.trimRepeats(Monokakido.group(found, d))) do
-            if e.tabs then
-                results[#results + 1] = tab_result(d, e, opts.display_word or e.lookup_word)
-            else
-                local word = e.key
-                if Lookup.isInternalKey(word) or (e.linked and Lookup.isRecordKey(word)) then word = opts.display_word end
-                results[#results + 1] = make_result(d, e, word)
+            for _, e in ipairs(Lookup.trimRepeats(Monokakido.group(found, d))) do
+                if e.tabs then
+                    results[#results + 1] = tab_result(d, e, opts.display_word or e.lookup_word)
+                else
+                    local word = e.key
+                    if Lookup.isInternalKey(word) or (e.linked and Lookup.isRecordKey(word)) then word = opts.display_word end
+                    results[#results + 1] = make_result(d, e, word)
+                end
             end
         end
         if failed then problems[#problems + 1] = { dict = d, state = failed } end
     end
-    return results, problems
+    if opts.probe and #launchers > 0 then
+        local matches = opts.probe(launchers, opts.tick)
+        if matches then
+            local visible = {}
+            for _, result in ipairs(results) do
+                if not (result.mdict.search and matches[result.mdict.id] == false) then
+                    visible[#visible + 1] = result
+                end
+            end
+            results = visible
+        end
+    end
+    return results, problems, keyed
 end
 
 return Lookup

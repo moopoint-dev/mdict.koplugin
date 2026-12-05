@@ -23,6 +23,7 @@ local Integration = {
     installed = false,
     state = nil, -- { library, settings, renderer (optional), playSound, stopSound (optional) }
     ifos_injected = false,
+    input_search = {},
 }
 
 local function find_upvalue(fn, name)
@@ -176,24 +177,38 @@ end
 function Integration.startSdcv(orig, rd, word, dict_names, fuzzy_search)
     local _ = require("gettext")
     local T = require("ffi/util").template
+    local search = Integration.input_search[rd]
+    -- A selection uses the word KOReader cleaned before calling startSdcv.
+    if search and not search.query then search = word:find("%S") and { query = word } or nil end
     local targets, others = mdict_targets(rd, dict_names)
     if #targets == 0 then
         return orig(rd, word, dict_names, fuzzy_search)
     end
-    local results
-    local t_sdcv = clock()
-    Integration.lookup_started = t_sdcv
-    if others == nil or #others > 0 then
-        results = orig(rd, word, others, fuzzy_search)
-    else
-        results = {}
+    local results, t_sdcv
+    local has_stardict = others == nil or #others > 0
+    local started = clock()
+    Integration.lookup_started = started
+    local function lookup_other()
+        local t0 = clock()
+        results = has_stardict and orig(rd, word, others, fuzzy_search) or {}
+        t_sdcv = clock() - t0
+        local msg = rd.lookup_progress_msg
+        Integration.pending_message = nil
+        if type(msg) == "table" and msg.invisible then
+            Integration.pending_message = { rd = rd, msg = msg,
+                due = started + (tonumber(rd.lookup_msg_delay) or 0.5) }
+        end
     end
-    t_sdcv = clock() - t_sdcv
-    local msg = rd.lookup_progress_msg
-    Integration.pending_message = nil
-    if type(msg) == "table" and msg.invisible then
-        Integration.pending_message = { rd = rd, msg = msg,
-            due = Integration.lookup_started + (tonumber(rd.lookup_msg_delay) or 0.5) }
+    local probe = Integration.state.searchProbe
+    local overlap = search and not search.query:find("^%s*:") and probe
+        and Integration.state.parallelSearch and has_stardict and coroutine.running()
+    if overlap then
+        local search_probe = probe
+        probe = function(candidates, tick)
+            return search_probe(candidates, tick, lookup_other)
+        end
+    else
+        lookup_other()
     end
     local words = Integration.candidates(rd, word)
     local all_cjk = true
@@ -204,15 +219,20 @@ function Integration.startSdcv(orig, rd, word, dict_names, fuzzy_search)
     local st = require("mdict/reader").stats
     st.key_blocks, st.record_blocks, st.bytes, st.seconds = 0, 0, 0, 0
     local t0, c0 = clock(), os.clock()
-    local mres, problems = Lookup.run(targets, words, { fuzzy = fuzzy_search and not all_cjk, display_word = display,
-        tick = Integration.showLookupMessage })
+    local mres, problems, keyed = Lookup.run(targets, words, {
+        fuzzy = fuzzy_search and not all_cjk, display_word = display, search = search,
+        probe = probe, tick = Integration.showLookupMessage,
+    })
+    -- No search launchers called the probe, so run the native lookup here.
+    if not results then lookup_other() end
     if #mres == 0 and #problems == 0 and all_cjk then
-        mres, problems = Integration.prefixLookup(targets, word, display)
+        mres, problems = Integration.prefixLookup(keyed, word, display)
     end
-    require("logger").info(string.format("MDict: looked up in %d dictionaries: %d results in %.0f ms (%.0f ms CPU),"
+    require("logger").info(string.format("MDict: looked up in %d dictionaries: %d results in %.0f ms (%.0f ms CPU)%s,"
         .. " %d key and %d record blocks (%.0f KB) decoded in %.0f ms; other dictionaries %.0f ms",
         #targets, #mres, (clock() - t0) * 1000, (os.clock() - c0) * 1000,
-        st.key_blocks, st.record_blocks, st.bytes / 1024, st.seconds * 1000, t_sdcv * 1000))
+        overlap and " including StarDict" or "", st.key_blocks, st.record_blocks, st.bytes / 1024,
+        st.seconds * 1000, t_sdcv * 1000))
     for __, p in ipairs(problems) do
         local text
         if p.state == "indexing" then
@@ -243,6 +263,11 @@ function Integration.startSdcv(orig, rd, word, dict_names, fuzzy_search)
     local order = {}
     for i, name in ipairs(dict_names or rd.enabled_dict_names or {}) do
         if not order[name] then order[name] = i end
+    end
+    if search and search.previous then
+        for _, d in ipairs(targets) do
+            if d.id == search.previous.id then order[d.title] = 0; break end
+        end
     end
     local merged = {}
     for i, r in ipairs(results) do merged[#merged + 1] = { r = r, i = i } end
@@ -279,6 +304,9 @@ function Integration.prepareStatic(r, d, font_size)
     local px = Integration.cssPx(font_size)
     local ok, css = pcall(d.staticCss, d, r.definition, px)
     if ok then
+        if r.definition:find("hkoup-search-shortcut", 1, true) or r.definition:find("mk-search-shortcut", 1, true) then
+            css = (css or "") .. "\n.hkoup-search-shortcut,.mk-search-shortcut,.mk-article-search{display:none!important}"
+        end
         r.css = css
         if px ~= 1 then r.definition = Html.scaleStyleAttributes(r.definition, px) end
     else
@@ -304,12 +332,59 @@ function Integration.prepareResults(results)
     end
 end
 
+local function with_search(rd, search, lookup, ...)
+    local prior = Integration.input_search[rd]
+    Integration.input_search[rd] = search
+    local ok, first, second = pcall(lookup, ...)
+    Integration.input_search[rd] = prior
+    if not ok then error(first, 0) end
+    return first, second
+end
+
+-- ButtonTable and InputDialog's Enter handler both call the original button
+-- specification. Scope the raw query to that submission, before sdcv can yield.
+local function search_on_submit(rd, dialog, previous)
+    local available = Integration.state.searchAvailable
+    if not (dialog and available) then return end
+    for _, row in ipairs(dialog.buttons or {}) do
+        for _, button in ipairs(row) do
+            if button.is_enter_default and type(button.callback) == "function" then
+                local submit = button.callback
+                button.callback = function()
+                    local query = dialog:getInputText()
+                    if not query or not query:find("%S") or not available() then return submit() end
+                    return with_search(rd, { query = query, previous = previous }, submit)
+                end
+                return
+            end
+        end
+    end
+end
+
 function Integration.install(state)
     Integration.state = state
     if Integration.installed then return end
     Integration.installed = true
 
     local ReaderDictionary = require("apps/reader/modules/readerdictionary")
+    local orig_lookup_word = ReaderDictionary.onLookupWord
+    if orig_lookup_word then
+        ReaderDictionary.onLookupWord = function(rd, word, is_sane, boxes, highlight, link, ...)
+            local available = Integration.state.searchAvailable
+            if Integration.input_search[rd] or link or not (available and available()) then
+                return orig_lookup_word(rd, word, is_sane, boxes, highlight, link, ...)
+            end
+            return with_search(rd, {}, orig_lookup_word, rd, word, is_sane, boxes, highlight, link, ...)
+        end
+    end
+    local orig_show_lookup = ReaderDictionary.onShowDictionaryLookup
+    if orig_show_lookup then
+        ReaderDictionary.onShowDictionaryLookup = function(rd, ...)
+            local handled = orig_show_lookup(rd, ...)
+            search_on_submit(rd, rd.dictionary_lookup_dialog)
+            return handled
+        end
+    end
     local orig_startSdcv = ReaderDictionary.startSdcv
     ReaderDictionary.startSdcv = function(rd, word, dict_names, fuzzy_search)
         return Integration.startSdcv(orig_startSdcv, rd, word, dict_names, fuzzy_search)
@@ -336,11 +411,12 @@ function Integration.install(state)
                 return
             end
             local prefix, word = uri:match("^(bword://)(.*)$")
+            if not prefix and uri:sub(1, 8) == "entry://" then prefix, word = "bword://", uri:sub(9) end
             if not prefix and not uri:find("://") then prefix, word = "", uri end
             if word then
                 -- targets are written URL-encoded ("nucleic%20acid"), keys are not
                 local decoded = Html.decodeLinkTarget(word)
-                if decoded ~= word then
+                if prefix .. decoded ~= uri then
                     local copy = {}
                     for k, v in pairs(link) do copy[k] = v end
                     copy.uri, link, word = prefix .. decoded, copy, decoded
@@ -366,6 +442,23 @@ function Integration.installWidgetHooks()
     local orig_init = DictQuickLookup.init
     local orig_close = DictQuickLookup.onCloseWidget
     local orig_paint = DictQuickLookup.paintTo
+    local orig_lookup_input = DictQuickLookup.onLookupInputWord
+
+    if orig_lookup_input then
+        DictQuickLookup.onLookupInputWord = function(dql, ...)
+            local handled = orig_lookup_input(dql, ...)
+            if not dql.is_wiki and dql.ui and dql.ui.dictionary then
+                local r = DictTabs.result(dql)
+                local widget = dql.mdict_widget
+                local box = widget and widget.htmlbox_widget
+                local search = box and box.entry and box.entry.search
+                local previous = r and r.mdict and search and search.view
+                    and { id = r.mdict.id, view = search.view }
+                search_on_submit(dql.ui.dictionary, dql.input_dialog, previous)
+            end
+            return handled
+        end
+    end
 
     -- lays out the next MDict result while the reader looks at this one
     local function prefetch(dql)

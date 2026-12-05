@@ -2,14 +2,15 @@
 Chooses and owns the WebView renderer, and builds popup widgets with it.
 
 On Android the renderer is the system WebView, through the dex bridge. On Kindles with
-firmware 5.16 to 5.18 it can be the Kindle's own browser (experimental, off by default:
-renderers/kindle_browser.lua). On desktops it is Chromium for development: over its DevTools
+firmware 5.16 to 5.18 it can be the Kindle's own browser (see renderers/kindle_browser.lua).
+On desktops it is Chromium for development: over its DevTools
 pipe when MDICT_CHROMIUM names its binary, or through Playwright when MDICT_CHROMIUM_BRIDGE
 names tools/chromium-bridge/bridge.js. Anywhere else, or when the renderer fails, MDict
 entries fall back to KOReader's MuPDF widget.
 ]]
 
 local logger = require("logger")
+local Search = require("mdict/search")
 
 local Manager = {
     renderer = nil,
@@ -28,6 +29,17 @@ Manager.plugin_dir = plugin_dir
 
 local function info_log(...) logger.info("MDict:", ...) end
 
+local function kindle_shim() return plugin_dir() .. "/kindle/kindle_shim.so" end
+
+local function kindle_problems(KB, shim)
+    local problems = require("mdict/kindletest").problems({ is_kindle = true, shim = shim })
+    local avail = KB.availableMemory()
+    if #problems == 0 and avail and avail < KB.MIN_MEMORY then
+        problems[1] = string.format("only %d MB of memory is available", math.floor(avail / 1048576))
+    end
+    return problems
+end
+
 -- The Kindle's browser as a bridge, unless the reader turned it off or something stands in the way.
 -- Returns the bridge, or nil, why, and whether to say nothing: on by default, it quietly leaves
 -- Kindles that cannot run it (another firmware, no display server, little memory...) to MuPDF.
@@ -35,14 +47,9 @@ local function kindle_bridge(state)
     local setting = state.settings and state.settings.kindle_browser
     if setting == false then return nil, "off" end
     local KB = require("renderers/kindle_browser")
-    local Test = require("mdict/kindletest")
-    local shim = plugin_dir() .. "/kindle/kindle_shim.so"
+    local shim = kindle_shim()
     KB.killOrphans()
-    local problems = Test.problems({ is_kindle = true, shim = shim })
-    local avail = KB.availableMemory()
-    if #problems == 0 and avail and avail < KB.MIN_MEMORY then
-        problems[1] = string.format("only %d MB of memory is available", math.floor(avail / 1048576))
-    end
+    local problems = kindle_problems(KB, shim)
     if #problems > 0 then return nil, table.concat(problems, " "), setting == nil end
     -- the first lookup waits for the browser (14 s on a Paperwhite 4) and its first page
     local UIManager = require("ui/uimanager")
@@ -461,10 +468,49 @@ local function remember_vertical(settings, id, vertical)
     if settings.vertical_seen[id] ~= vertical then settings.vertical_seen[id] = vertical end
 end
 
+function Manager.searchAvailable(state)
+    local settings = state.settings or {}
+    if Manager.failed or settings.renderer == "mupdf" then return false end
+    if require("renderers/android_bridge").isAvailable() then return true end
+    local Device = require("device")
+    if not (Device.isKindle and Device:isKindle()) or settings.kindle_browser == false then return false end
+    if Manager.renderer then return Manager.renderer.bridge.kindle ~= nil end
+    -- The renderer still starts on the first result. Opening the native input is cheap.
+    return #kindle_problems(require("renderers/kindle_browser"), kindle_shim()) == 0
+end
+
+function Manager.searchProbe(state, candidates, tick, lookup_other)
+    local renderer = Manager.get(state)
+    local function probe()
+        local ok, matches, err = pcall(function()
+            return require("renderers/search_probe").run(renderer, candidates, tick)
+        end)
+        if not ok or err then logger.warn("MDict: could not finish checking search results:", ok and err or matches) end
+        if ok then return matches end
+    end
+    if lookup_other and renderer and renderer.bridge.cached_probe_files then
+        -- KOReader yields to UIManager while the sdcv process runs. The WebView
+        -- can check Equals during that wait, using the same probe as before.
+        local job = renderer:startJob(probe)
+        local ok, err = pcall(lookup_other)
+        if not ok then
+            renderer:cancelJob(job)
+            error(err, 0)
+        end
+        renderer:finishJob(job)
+        if job.ok then return job.result end
+        return
+    end
+    if lookup_other then lookup_other() end
+    if renderer then return probe() end
+end
+
 --- A WebScrollWidget for an MDict result in a DictQuickLookup, or nil to use MuPDF.
 -- opts (for laying out a result ahead): definition (the result's own, instead of the shown
 -- one's), avoid (renderer slot ids to leave alone), background (in a background job).
 function Manager.widget(state, dql, r, opts)
+    local search = r.mdict.search
+    if search and not Manager.searchAvailable(state) then return nil end
     if not opts then
         local ready = Manager.takePrefetched(dql, r)
         if ready then return ready end
@@ -485,13 +531,14 @@ function Manager.widget(state, dql, r, opts)
     local settings = state.settings or {}
     local user_font = settings.user_font
     if not (user_font and user_font.file and user_font.scope) then user_font = nil end
-    local writing = Manager.dictSetting(settings, d.id, "writing", "auto")
+    local article_writing = Manager.dictSetting(settings, d.id, "writing", "auto")
+    local writing = search and "horizontal" or article_writing
     local vertical_hint = writing == "vertical"
     if writing == "auto" then vertical_hint = vertical_seen(settings, d.id) or false end
     local clock = require("renderers/webview").clock
     local t_html = clock()
     local stylesheets, body = d:stylesheetsOf(r.mdict.html)
-    local query = appended(dql, r, opts.definition)
+    if not search then body = body .. '<div class="mdict-query">' .. appended(dql, r, opts.definition) .. "</div>" end
     local Device = require("device")
     local eink = settings.eink
     if eink == nil then eink = Device:hasEinkScreen() end
@@ -503,6 +550,9 @@ function Manager.widget(state, dql, r, opts)
         renderer = renderer,
         doc = {
             dict_id = d.id,
+            search = search and search.kind,
+            search_template = renderer.bridge.android and search and search.kind == "hkoup" and d.search_command
+                and (tostring(d.search_command) .. "\0" .. body) or nil,
             cache_root = d.res_dir,
             stylesheets = linked,
             round_sheets = round_sheets,
@@ -513,7 +563,16 @@ function Manager.widget(state, dql, r, opts)
             user_css = d:userCss(),
         },
         entry = {
-            html = body .. '<div class="mdict-query">' .. query .. "</div>",
+            html = body,
+            search = search,
+            inline_article = search and function(href)
+                local html = Search.inlineArticle(d, href)
+                if not html then return end
+                local sheets, article = d:stylesheetsOf(html)
+                local styles, round, flat = Manager.documentSheets(renderer, d, sheets)
+                return { html = article, stylesheets = styles, round_sheets = round, flat_sheets = flat,
+                    writing = article_writing }
+            end or nil,
             anchor = r.mdict.anchor,
             zoom = ((dql.dict_font_size or 20) / 20) * (settings.zoom or 1) * (renderer.bridge.zoom or 1),
             eink = eink,
@@ -521,7 +580,7 @@ function Manager.widget(state, dql, r, opts)
             pagination = Manager.dictSetting(settings, d.id, "pagination", "auto"),
         },
         vertical_hint = vertical_hint,
-        on_layout = function(box) remember_vertical(settings, d.id, box.vertical) end,
+        on_layout = not search and function(box) remember_vertical(settings, d.id, box.vertical) end or nil,
         avoid_slots = opts.avoid,
         label = d.title,
         background = opts.background,
@@ -545,15 +604,15 @@ function Manager.widget(state, dql, r, opts)
         widget and widget.htmlbox_widget.page_count or 0))
     if not widget then
         if opts.background then return nil, err end
-        logger.warn("MDict: WebView could not show the entry:", err)
+        logger.warn("MDict: WebView could not show", d.title, r.mdict.key, err)
         local b = renderer.bridge
         local timed_out = err and err:find("timeout", 1, true)
         if (b.alive and not b:alive()) or (err and not timed_out and (err:find("^open") or err:find("^load"))) then
             Manager.disable(err)
-        elseif timed_out then
+        elseif timed_out and not b.android then
             -- An entry that took too long (a heavy page, fonts extracted for the first time) is
-            -- shown by MuPDF; the WebView is given up for the session only when the next one times
-            -- out too. (Giving up at once left every later entry to MuPDF.)
+            -- shown by MuPDF. Android can replace the timed-out WebView. On the Kindle the
+            -- shared browser is given up for the session after consecutive timeouts.
             Manager.timeouts = Manager.timeouts + 1
             if Manager.timeouts >= Manager.MAX_TIMEOUTS then Manager.disable(err) end
         end
@@ -568,6 +627,20 @@ end
 Manager.PREFETCH_DELAY = 0.3 -- seconds after a result is shown
 -- after a popup opens, so that the popup's own first refresh comes first
 Manager.FIRST_PREFETCH_DELAY = 1
+Manager.ANDROID_SEARCH_PREFETCH_DELAY = 0.5
+Manager.RECENT_SEARCH_RESULTS = 2
+
+local function release_widget(w)
+    local box = w.htmlbox_widget
+    if box and box.slot and box.slot.owner == box then box.slot.held = nil end
+    w:free()
+end
+
+local function recent_index(dql, result)
+    for i, p in ipairs(dql.mdict_recent or {}) do
+        if p.r == result then return i end
+    end
+end
 
 --- Frees the result laid out ahead for a popup, and stops laying it out.
 function Manager.dropPrefetch(dql)
@@ -577,27 +650,45 @@ function Manager.dropPrefetch(dql)
     p.dropped = true
     if p.job and not p.job.done and Manager.renderer then Manager.renderer:cancelJob(p.job) end
     if p.widget then
-        local box = p.widget.htmlbox_widget
-        if box and box.slot then box.slot.held = nil end
-        p.widget:free()
+        release_widget(p.widget)
         p.widget = nil
     end
 end
 
+function Manager.releaseResults(dql)
+    Manager.dropPrefetch(dql)
+    for _, p in ipairs(dql.mdict_recent or {}) do release_widget(p.widget) end
+    dql.mdict_recent = nil
+end
+
 --- The widget laid out ahead for result r, if it is the one (finishing it first if needed).
 function Manager.takePrefetched(dql, r)
-    local p = dql and dql.mdict_prefetch
-    if not (p and p.r == r) then return nil end
-    if p.job and not p.job.done and Manager.renderer then Manager.renderer:finishJob(p.job) end
+    if not dql then return nil end
+    local recent = recent_index(dql, r)
+    local p
+    if recent then
+        p = table.remove(dql.mdict_recent, recent)
+    else
+        p = dql.mdict_prefetch
+        if not (p and p.r == r) then return nil end
+        if p.job and not p.job.done and Manager.renderer then
+            if not p.started then
+                Manager.dropPrefetch(dql)
+                return nil
+            end
+            Manager.renderer:finishJob(p.job)
+        end
+        dql.mdict_prefetch = nil
+    end
     local w = p.widget
-    dql.mdict_prefetch = nil
     if not w then return nil end
-    if p.width ~= dql.content_width or p.height ~= dql.definition_height or p.font ~= dql.dict_font_size then
-        w:free()
+    local box = w.htmlbox_widget
+    if box.renderer ~= Manager.renderer or p.width ~= dql.content_width
+            or p.height ~= dql.definition_height or p.font ~= dql.dict_font_size then
+        release_widget(w)
         return nil
     end
-    local box = w.htmlbox_widget
-    if box.slot then box.slot.held = nil end
+    if box.slot and box.slot.owner == box then box.slot.held = nil end
     box.background = false
     return w
 end
@@ -616,19 +707,33 @@ local function nearest_web(dql, step)
     end
 end
 
---- With one page (the Kindle's browser): keeps the MDict result the reader moves away from
--- to another dictionary's (its widget and the pages drawn), for when they come back.
+--- Keeps the result the reader leaves so returning to it can reuse its rendered pages.
 -- w: the widget, r: its result. Returns true when it is kept (else the caller frees it).
 function Manager.keep(state, dql, w, r)
     local renderer = Manager.renderer
     local settings = state.settings or {}
-    if settings.prefetch == false or not (renderer and renderer.max_slots < 2) then return false end
+    if settings.prefetch == false or not renderer then return false end
     local box = w and w.htmlbox_widget
     if not (box and r and dql.results) then return false end
     local shown = dql.results[dql.dict_index]
+    if shown == r then return false end -- rebuilt at a new size
+    if renderer.max_slots > 1 then
+        if not (renderer.bridge.android and box.mode == "search" and not box.sound) then return false end
+        local recent = dql.mdict_recent or {}
+        dql.mdict_recent = recent
+        -- The result being opened is taken out of the list after this update.
+        if #recent >= Manager.RECENT_SEARCH_RESULTS and not recent_index(dql, shown) then
+            release_widget(table.remove(recent, 1).widget)
+        end
+        box:stopWork()
+        box.background = true
+        if box.slot and box.slot.owner == box then box.slot.held = true end
+        recent[#recent + 1] = { r = r, widget = w, width = dql.content_width,
+            height = dql.definition_height, font = dql.dict_font_size }
+        return true
+    end
     local p = dql.mdict_prefetch
-    -- the same result again (a new font size), or the one kept or laid out ahead is wanted
-    if shown == r or (p and p.r == shown) then return false end
+    if p and p.r == shown then return false end
     local index
     for i, x in ipairs(dql.results) do
         if x == r then index = i end
@@ -663,9 +768,13 @@ function Manager.prefetch(state, dql)
     local p = dql.mdict_prefetch
     if p and p.r == r then return end
     Manager.dropPrefetch(dql)
-    if not is_web(r) then return end
+    if not is_web(r) or recent_index(dql, r) then return end
     local renderer = Manager.get(state)
     if not (renderer and renderer.schedule) then return end
+    if r.mdict.search then
+        if not (renderer.bridge.android and renderer.max_slots > 1) then return end
+        if not last then delay = Manager.ANDROID_SEARCH_PREFETCH_DELAY end
+    end
     -- with one page, laying out ahead while an MDict result is shown would take its page
     if renderer.max_slots < 2 and dql.mdict_widget then return end
     local avoid = {}
@@ -674,10 +783,19 @@ function Manager.prefetch(state, dql)
     p = { r = r, index = index, width = dql.content_width, height = dql.definition_height, font = dql.dict_font_size }
     dql.mdict_prefetch = p
     p.job = renderer:startJob(function()
+        p.started = true
         local w, err = Manager.widget(state, dql, r, { definition = r.definition, avoid = avoid, background = true })
         if not w then return nil, err end
         local box = w.htmlbox_widget
-        box:_pageBb(box.page_number)
+        local ok, failure = pcall(box._pageBb, box, box.page_number)
+        if not ok then
+            release_widget(w)
+            error(failure, 0)
+        end
+        if box.slot and box.slot.lost then
+            release_widget(w)
+            return nil, box.slot.lost
+        end
         return w
     end, function(job)
         local w = job.ok and job.result or nil

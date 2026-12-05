@@ -98,9 +98,14 @@ function MDict:init()
     local Manager = require("renderers/manager")
     state.settings = settings()
     state.renderer = function() return Manager.get(state) end
+    state.searchAvailable = function() return Manager.searchAvailable(state) end
+    state.parallelSearch = require("renderers/android_bridge").isAvailable()
+    state.searchProbe = function(candidates, tick, lookup_other)
+        return Manager.searchProbe(state, candidates, tick, lookup_other)
+    end
     state.widget = function(dql, r) return Manager.widget(state, dql, r) end
     state.prefetch = function(dql) return Manager.prefetch(state, dql) end
-    state.dropPrefetch = function(dql) return Manager.dropPrefetch(dql) end
+    state.dropPrefetch = function(dql) return Manager.releaseResults(dql) end
     state.keep = function(dql, w, r) return Manager.keep(state, dql, w, r) end
     state.stopSound = function() Manager.stopSound() end
     state.lookupMessageDue = Integration.lookupMessageDue

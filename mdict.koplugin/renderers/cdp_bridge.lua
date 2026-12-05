@@ -28,6 +28,7 @@ local monotonic = require("mdict/clock")
 
 local Bridge = {}
 Bridge.__index = Bridge
+Bridge.exact_probe_postings = "batch"
 
 Bridge.NEED_TIMEOUT = 4 -- seconds a request waits for a resource Lua extracts
 Bridge.SETUP_TIMEOUT = 30
@@ -71,6 +72,18 @@ end
 
 local function url_decode(s)
     return (s:gsub("%%(%x%x)", function(h) return string.char(tonumber(h, 16)) end))
+end
+
+local function equals_terms(url)
+    local query = url:match("^[^?]+%?([^#]+)$")
+    if not query or #query > 4096 then return end
+    local terms = {}
+    for field in query:gmatch("[^&]+") do
+        local term = field:match("^equals=(.+)$")
+        if not term then return end
+        terms[#terms + 1] = url_decode(term)
+    end
+    if #terms > 0 then return terms end
 end
 
 --- opts:
@@ -261,6 +274,9 @@ end
 -- Answers an intercepted request with a file's contents (data), 404 without them, or fails
 -- it (req.abort).
 function Bridge:_answer(slot, req, data, ctype)
+    if self.browser_major == 75 and ctype == "text/javascript; charset=utf-8" and req.resource and data then
+        data = require("renderers/kindle_search").script(req.resource, data)
+    end
     local status = data and "200" or "404"
     if slot.intercept == "fetch" then
         if req.abort then
@@ -301,6 +317,9 @@ end
 
 function Bridge:_serveFile(slot, req, file)
     local data = file and file ~= "" and read_file(file)
+    if data and req.equals then
+        data = require("renderers/probe_postings").select(data, req.equals) or data
+    end
     self:_answer(slot, req, data or nil, data and content_type(file))
 end
 
@@ -320,6 +339,10 @@ function Bridge:_request(slot, req)
     if path:sub(1, 10) == "/__file__/" then return self:_serveFile(slot, req, slot.files[path:sub(11)]) end
     local rel = path:gsub("^/+", "")
     if rel == "" or rel:find("..", 1, true) then return self:_answer(slot, req, nil) end
+    req.resource = rel
+    if host == "search-probe.mdict.local" and rel:match("^__probe__/%d+/%d+/native%-%d+%-%d+%.js$") then
+        req.equals = equals_terms(req.url)
+    end
     local file = slot.root ~= "" and (slot.root .. "/" .. rel) or nil
     local f = file and io.open(file, "rb")
     if f then

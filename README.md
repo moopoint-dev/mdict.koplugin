@@ -106,6 +106,14 @@ keep that file next to the `.mdx`.
   on each page.
 - Hold a word to look it up; hold and drag to select. *Find in definition*
   searches the whole entry.
+- Select text in a book or enter a word or phrase in KOReader’s *Dictionary
+  lookup* or popup edit field. Each supported HKOUP or Monokakido dictionary
+  contributes one search page when the bundled index finds a match in any tab.
+  Monokakido uses **Equals** for this check regardless of the mode selected
+  on the search page. A dictionary whose index could not be checked stays in
+  the list. Use its tabs, HKOUP’s letter jumps, or Monokakido’s match modes to
+  find an article. This works with the Android WebView renderer and the
+  experimental Kindle browser renderer.
 - Tap a speaker icon or an audio player to hear the recording (Android; AAC, MP3,
   Ogg and WAV play, Speex does not). A recording the dictionary only links on the
   web is downloaded when you tap it, once KOReader is online, and kept for the next time.

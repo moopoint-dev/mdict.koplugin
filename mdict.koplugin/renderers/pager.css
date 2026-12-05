@@ -40,6 +40,46 @@ body.mdict-vertical #mdict-content {
 /* slices: one long strip, moved and clipped a page at a time by pager.js */
 body.mdict-slices #mdict-content { columns: auto; column-width: auto; height: auto; }
 body.mdict-slices.mdict-vertical #mdict-content { width: auto; height: var(--mdict-page-h); }
+
+/* KOReader provides the query field. Search results keep their own scrolling lists. */
+#mdict-zoom .hkoup-search-shortcut,
+#mdict-zoom .mk-article-search,
+#mdict-zoom .mk-search-shortcut,
+body.mdict-search #mdict-zoom .hkoup-search[data-hkoup-search-command] > form,
+body.mdict-search #mdict-zoom .mk-dynamic-panel > form { display: none !important; }
+body.mdict-search #mdict-content { columns: auto; }
+.mdict-inline-source { display: none !important; }
+#mdict-inline-article { display: block; overflow: auto; }
+mdict-article-body { display: block; }
+#mdict-inline-article.mdict-inline-vertical { direction: rtl; }
+.mdict-inline-vertical > mdict-article-body {
+  direction: ltr; writing-mode: vertical-rl; width: max-content; min-width: 100%;
+}
+body.mdict-search #mdict-zoom .hkoup-search[data-hkoup-search-command] > nav {
+  grid-row: 1; grid-column: 1 / -1;
+  flex-wrap: wrap; overflow: visible;
+}
+body.mdict-search #mdict-zoom .hkoup-search[data-hkoup-search-command] > .hkoup-search-status {
+  grid-row: 2; grid-column: 1;
+  margin: .25rem 0;
+}
+body.mdict-search #mdict-zoom .hkoup-search[data-hkoup-search-command] > .hkoup-script-controls {
+  margin: 0 .25rem .25rem auto;
+}
+body.mdict-search #mdict-zoom .mk-dynamic-panel > .mk-search-tablist { flex-wrap: wrap; overflow: visible; }
+body.mdict-search #mdict-zoom .mk-dynamic-mode { align-self: start; margin-top: .35rem; }
+body.mdict-search #mdict-zoom .mk-dynamic-mode-menu { top: 0; }
+body.mdict-search #mdict-zoom .mk-dynamic-mode-menu > button {
+  min-height: 2.2rem; padding-top: .25rem; padding-bottom: .25rem;
+}
+body.mdict-search #mdict-zoom .hkoup-word-index { grid-template-columns: minmax(0, 1fr) auto; }
+body.mdict-search #mdict-zoom .hkoup-word-letters {
+  display: grid;
+  grid-auto-flow: column;
+  grid-auto-columns: 1.3rem;
+  grid-template-rows: repeat(var(--mdict-rail-rows, 1), 1.1rem);
+  justify-content: start;
+}
 /* pages are captured as still images */
 #mdict-zoom *, #mdict-zoom *::before, #mdict-zoom *::after {
   transition: none !important; animation-duration: 0s !important; animation-delay: 0s !important;

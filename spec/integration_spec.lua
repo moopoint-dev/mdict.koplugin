@@ -65,6 +65,162 @@ describe("integration", function()
         assert.is_true(results[1].no_result)
     end)
 
+    it("opens HKOUP search for a typed key miss ahead of an MDX prefix match", function()
+        Integration.state.searchAvailable = function() return true end
+        rd:onShowDictionaryLookup()
+        local dialog = rd.dictionary_lookup_dialog
+        dialog.input = "the capital"
+        dialog.buttons[1][1].callback()
+        Integration.state.searchAvailable = nil
+        local result
+        for _, r in ipairs(rd.shown.results) do if r.dict == "HKOUP Search" then result = r end end
+        assert.truthy(result)
+        assert.equal("the capital", result.word)
+        assert.equal("the capital", result.mdict.search.query)
+        assert.truthy(result.mdict.html:find("data-hkoup-search-command", 1, true))
+        local regular = rd:startSdcv("the capital", { "HKOUP Search" }, true)
+        assert.equal("the capitalism", regular[1].word)
+        assert.is_nil(regular[1].mdict.search)
+    end)
+
+    it("passes a typed Monokakido pattern verbatim and opens keyed search launchers", function()
+        Integration.state.searchAvailable = function() return true end
+        rd:onShowDictionaryLookup()
+        local dialog = rd.dictionary_lookup_dialog
+        dialog.input = "p?ach"
+        dialog.buttons[1][1].callback()
+        Integration.state.searchAvailable = nil
+        local result
+        for _, r in ipairs(rd.shown.results) do if r.dict == "Monokakido Search" then result = r end end
+        assert.truthy(result)
+        assert.equal("p?ach", result.mdict.search.query)
+        local regular = rd:startSdcv("peach", { "Monokakido Search" }, false)
+        assert.equal("monokakido", regular[1].mdict.search.kind)
+    end)
+
+    it("routes typed exact hits directly to a search page in each supported dictionary", function()
+        local hkoup, mono = lib:byTitle("HKOUP Search"), lib:byTitle("Monokakido Search")
+        local checked, originals = {}, {}
+        for _, d in ipairs({ hkoup, mono }) do
+            d.search_command = nil
+            originals[d] = d.lookup
+            d.lookup = function(self, word, opts)
+                checked[#checked + 1] = word
+                return originals[self](self, word, opts)
+            end
+        end
+        Integration.state.searchAvailable = function() return true end
+        local ok, err = pcall(function()
+            for _, word in ipairs({ "the capitalism", "cheap", "apples" }) do
+                rd:onShowDictionaryLookup()
+                local dialog = rd.dictionary_lookup_dialog
+                dialog.input = word
+                dialog.buttons[1][1].callback()
+                local pages, ordinary = {}, {}
+                for _, r in ipairs(rd.shown.results) do
+                    if r.dict == hkoup.title or r.dict == mono.title then
+                        assert.is_nil(pages[r.dict])
+                        assert.truthy(r.mdict.search)
+                        assert.equal(word, r.mdict.search.query)
+                        pages[r.dict] = true
+                    else
+                        ordinary[r.dict] = r
+                    end
+                end
+                assert.same({ [hkoup.title] = true, [mono.title] = true }, pages)
+                if word == "apples" then
+                    assert.equal("Apple", ordinary["Basic Test"].word)
+                    assert.equal("star apples", ordinary.Star.definition)
+                end
+            end
+            assert.is_true(rd:onLookupWord("cheap"))
+            for _, r in ipairs(rd.shown.results) do
+                if r.dict == mono.title then assert.equal("cheap", r.mdict.search.query) end
+            end
+            assert.truthy(#checked > 0)
+            for _, word in ipairs(checked) do
+                assert.truthy(word == ":hkoup-search" or word == ":monokakido-search", word)
+            end
+            rd:onHtmlDictionaryLinkTapped(mono.title, { uri = "entry://cheap" })
+            assert.equal(1, #rd.shown.results)
+            assert.equal("cheap", rd.shown.results[1].mdict.key)
+            assert.is_nil(rd.shown.results[1].mdict.search)
+        end)
+        for d, lookup in pairs(originals) do d.lookup = lookup end
+        Integration.state.searchAvailable = nil
+        assert(ok, err)
+    end)
+
+    it("keeps native, keyed and unconfirmed results when one search index is empty", function()
+        local hkoup, mono = lib:byTitle("HKOUP Search"), lib:byTitle("Monokakido Search")
+        Integration.state.searchAvailable = function() return true end
+        Integration.state.searchProbe = function(launchers)
+            local checks = {}
+            for _, launcher in ipairs(launchers) do checks[launcher.dict.id] = launcher.search end
+            assert.equal(2, #launchers)
+            assert.equal("apples", checks[hkoup.id].query)
+            assert.same({ mode = "starts", scope = 0, exactCase = false }, checks[mono.id].view)
+            return { [hkoup.id] = false }
+        end
+        local ok, err = pcall(function()
+            rd:onShowDictionaryLookup()
+            local dialog = rd.dictionary_lookup_dialog
+            dialog.input = "apples"
+            dialog.buttons[1][1].callback()
+        end)
+        Integration.state.searchProbe, Integration.state.searchAvailable = nil, nil
+        assert(ok, err)
+        local found = {}
+        for _, r in ipairs(rd.shown.results) do found[r.dict] = r end
+        assert.is_nil(found[hkoup.title])
+        assert.equal("apples", found[mono.title].mdict.search.query)
+        assert.equal("Apple", found["Basic Test"].word)
+        assert.equal("star apples", found.Star.definition)
+    end)
+
+    it("merges StarDict results after starting the Android Equals probe", function()
+        local hkoup, mono = lib:byTitle("HKOUP Search"), lib:byTitle("Monokakido Search")
+        local names = { mono.title, "Star", hkoup.title }
+        local calls = rd.sdcv_calls or 0
+        Integration.state.parallelSearch = true
+        Integration.state.searchProbe = function(launchers, _, lookup_other)
+            assert.equal(2, #launchers)
+            assert.equal(calls, rd.sdcv_calls or 0)
+            assert.equal("function", type(lookup_other))
+            lookup_other()
+            assert.equal(calls + 1, rd.sdcv_calls)
+            return { [hkoup.id] = false, [mono.id] = true }
+        end
+        local co = coroutine.create(function()
+            Integration.input_search[rd] = { query = "apples" }
+            return rd:startSdcv("apples", names, false)
+        end)
+        local ok, results = coroutine.resume(co)
+        Integration.input_search[rd], Integration.state.parallelSearch, Integration.state.searchProbe = nil, nil, nil
+        assert.is_true(ok, results)
+        assert.equal(2, #results)
+        assert.equal(mono.title, results[1].dict)
+        assert.equal("Star", results[2].dict)
+    end)
+
+    it("uses ordinary CJK prefix fallback after the only search launcher is empty", function()
+        local hkoup = lib:byTitle("HKOUP Search")
+        local lookup = hkoup.lookup
+        local prefix_calls = 0
+        hkoup.lookup = function(self, word, opts)
+            if word == "日本語" then prefix_calls = prefix_calls + 1 end
+            return lookup(self, word, opts)
+        end
+        Integration.state.searchProbe = function() return { [hkoup.id] = false } end
+        Integration.input_search[rd] = { query = "日本語の辞書" }
+        local ok, results = pcall(rd.startSdcv, rd, "日本語の辞書", { hkoup.title, "Basic Test" }, false)
+        Integration.input_search[rd], Integration.state.searchProbe, hkoup.lookup = nil, nil, lookup
+        assert(ok, results)
+        assert.equal(0, prefix_calls)
+        assert.equal(1, #results)
+        assert.equal("日本語", results[1].word)
+    end)
+
     it("shows KOReader's lookup message once it is due, while MDict looks words up", function()
         local repaints = 0
         package.loaded["ui/uimanager"] = { unschedule = function() end,
