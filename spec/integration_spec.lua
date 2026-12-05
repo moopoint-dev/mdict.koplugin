@@ -151,6 +151,42 @@ describe("integration", function()
         assert(ok, err)
     end)
 
+    it("opens a linked article when the same key has a search launcher", function()
+        local mono = lib:byTitle("Monokakido Search")
+        rd:onHtmlDictionaryLinkTapped(mono.title, { uri = "entry://particularize" })
+        assert.equal(1, #rd.shown.results)
+        local result = rd.shown.results[1]
+        assert.equal("particularize", result.mdict.key)
+        assert.is_nil(result.mdict.search)
+        assert.truthy(result.mdict.html:find("An example.", 1, true))
+    end)
+
+    it("opens the article at its anchor when a search launcher shares the key", function()
+        local mono = lib:byTitle("Monokakido Search")
+        rd:onHtmlDictionaryLinkTapped(mono.title, { uri = "bword://%70articularize#example-1" })
+        assert.equal(1, #rd.shown.results)
+        local result = rd.shown.results[1]
+        assert.equal("example-1", result.mdict.anchor)
+        assert.truthy(result.mdict.html:find('id="example-1"', 1, true))
+    end)
+
+    it("keeps the launcher for native lookup and links that target only a launcher", function()
+        local mono = lib:byTitle("Monokakido Search")
+        local enabled = rd.enabled_dict_names
+        rd.enabled_dict_names = { mono.title }
+        Integration.state.searchAvailable = function() return true end
+        rd:onShowDictionaryLookup()
+        local dialog = rd.dictionary_lookup_dialog
+        dialog.input = "particularize"
+        dialog.buttons[1][1].callback()
+        rd.enabled_dict_names = enabled
+        Integration.state.searchAvailable = nil
+        assert.equal(1, #rd.shown.results)
+        assert.equal("particularize", rd.shown.results[1].mdict.search.query)
+        rd:onHtmlDictionaryLinkTapped(mono.title, { uri = "entry://peach" })
+        assert.equal("monokakido", rd.shown.results[1].mdict.search.kind)
+    end)
+
     it("keeps native, keyed and unconfirmed results when one search index is empty", function()
         local hkoup, mono = lib:byTitle("HKOUP Search"), lib:byTitle("Monokakido Search")
         Integration.state.searchAvailable = function() return true end

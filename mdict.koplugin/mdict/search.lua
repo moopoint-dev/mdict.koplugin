@@ -7,9 +7,9 @@ local commands = {
     { key = ":monokakido-search", marker = "data-mk-dynamic-command", kind = "monokakido" },
 }
 
+--- Recognizes a launcher record, even when the requested key has a fragment.
 function Search.of(entry)
     if entry.search then return entry.search end
-    if entry.anchor then return end
     for _, spec in ipairs(commands) do
         if entry.record:find(spec.marker, 1, true) then return { kind = spec.kind } end
     end

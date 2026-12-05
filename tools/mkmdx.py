@@ -308,11 +308,13 @@ def fixtures(out):
         "the capitalism": "<p>A regular lookup result.</p>",
     }, title="HKOUP Search")
     mono_script = '<script src="monokakido-search.js"></script>'
-    write(os.path.join(out, "search-monokakido.mdx"), {
-        ":monokakido-search": '<div data-mk-dynamic-command="OXFORD">' + mono_script + '</div>',
-        "peach": '<div data-mk-search-query="peach">' + mono_script + '</div>',
-        "cheap": '<p>An ordinary article with a headword.</p>',
-    }, title="Monokakido Search")
+    write(os.path.join(out, "search-monokakido.mdx"), [
+        (":monokakido-search", '<div data-mk-dynamic-command="OXFORD">' + mono_script + '</div>'),
+        ("peach", '<div data-mk-search-query="peach">' + mono_script + '</div>'),
+        ("cheap", '<p>An ordinary article with a headword.</p>'),
+        ("particularize", '<div data-mk-search-route="particularize">' + mono_script + '</div>'),
+        ("particularize", '<h1 class="headword">particularize</h1><p id="example-1">An example.</p>'),
+    ], title="Monokakido Search")
     print("fixtures written to", out)
 
 

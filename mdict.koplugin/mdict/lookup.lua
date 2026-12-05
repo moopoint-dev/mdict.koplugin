@@ -265,7 +265,7 @@ function Lookup.trimRepeats(entries)
 end
 
 local function make_result(d, entry, word, panel)
-    local search = not panel and Search.of(entry) or nil
+    local search = not (panel or entry.anchor) and Search.of(entry) or nil
     local html
     local function entry_html()
         if not html then
@@ -308,7 +308,8 @@ end
 
 --- Runs the lookups. dicts: Dictionary objects in display order; words: candidate words.
 -- opts: fuzzy, display_word (shown instead of internal keys), search (a native input
--- submission), probe (checks search launchers), tick (called between dictionaries).
+-- submission), article_link (prefer linked articles over launchers that share their key),
+-- probe (checks search launchers), tick (called between dictionaries).
 -- Returns results, a list of { dict, state } for dictionaries that could not answer,
 -- and the dictionaries that still use MDX keys for this lookup.
 function Lookup.run(dicts, words, opts)
@@ -335,6 +336,13 @@ function Lookup.run(dicts, words, opts)
                     e.lookup_word = w
                     found[#found + 1] = e
                 end
+            end
+            if opts.article_link and #found > 1 then
+                local articles = {}
+                for _, entry in ipairs(found) do
+                    if not Search.of(entry) then articles[#articles + 1] = entry end
+                end
+                if #articles > 0 then found = articles end
             end
             for _, e in ipairs(Lookup.trimRepeats(Monokakido.group(found, d))) do
                 if e.tabs then

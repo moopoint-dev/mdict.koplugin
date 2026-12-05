@@ -24,6 +24,7 @@ local Integration = {
     state = nil, -- { library, settings, renderer (optional), playSound, stopSound (optional) }
     ifos_injected = false,
     input_search = {},
+    article_link = {},
 }
 
 local function find_upvalue(fn, name)
@@ -177,7 +178,9 @@ end
 function Integration.startSdcv(orig, rd, word, dict_names, fuzzy_search)
     local _ = require("gettext")
     local T = require("ffi/util").template
-    local search = Integration.input_search[rd]
+    local link = Integration.article_link[rd]
+    if link and link.word ~= word then link = nil end
+    local search = not link and Integration.input_search[rd] or nil
     -- A selection uses the word KOReader cleaned before calling startSdcv.
     if search and not search.query then search = word:find("%S") and { query = word } or nil end
     local targets, others = mdict_targets(rd, dict_names)
@@ -215,13 +218,13 @@ function Integration.startSdcv(orig, rd, word, dict_names, fuzzy_search)
     for _, w in ipairs(words) do
         if not has_cjk(w) then all_cjk = false end
     end
-    local display = Integration.pending_display and Integration.pending_display[word]
+    local display = link and link.text
     local st = require("mdict/reader").stats
     st.key_blocks, st.record_blocks, st.bytes, st.seconds = 0, 0, 0, 0
     local t0, c0 = clock(), os.clock()
     local mres, problems, keyed = Lookup.run(targets, words, {
         fuzzy = fuzzy_search and not all_cjk, display_word = display, search = search,
-        probe = probe, tick = Integration.showLookupMessage,
+        article_link = link ~= nil, probe = probe, tick = Integration.showLookupMessage,
     })
     -- No search launchers called the probe, so run the native lookup here.
     if not results then lookup_other() end
@@ -402,6 +405,7 @@ function Integration.install(state)
     local orig_link = ReaderDictionary.onHtmlDictionaryLinkTapped
     ReaderDictionary.onHtmlDictionaryLinkTapped = function(rd, dictionary, link)
         local uri = link and link.uri
+        local target
         if uri and Integration.state.library:byTitle(dictionary) then
             -- handled inside the entry (bword://#x: a place in the same entry, nothing to look up)
             if uri:sub(1, 1) == "#" or uri:find("^bword://#") then return end
@@ -419,15 +423,15 @@ function Integration.install(state)
                 if prefix .. decoded ~= uri then
                     local copy = {}
                     for k, v in pairs(link) do copy[k] = v end
-                    copy.uri, link, word = prefix .. decoded, copy, decoded
+                    copy.uri, link = prefix .. decoded, copy
                 end
-                if link.text and link.text ~= "" then
-                    Integration.pending_display = { [word] = link.text }
-                end
+                target = { word = decoded, text = link.text ~= "" and link.text or nil }
             end
         end
+        local previous = Integration.article_link[rd]
+        Integration.article_link[rd] = target
         local ok, err = pcall(orig_link, rd, dictionary, link)
-        Integration.pending_display = nil
+        Integration.article_link[rd] = previous
         if not ok then error(err, 0) end
     end
 
