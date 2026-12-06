@@ -73,6 +73,7 @@ public final class HtmlRenderer {
     private static final String PROBE_HOST = "search-probe.mdict.local";
     private static final Pattern PROBE_ASSET = Pattern.compile("([1-9][0-9]{0,5})/([a-z][a-z0-9_-]*\\.js)");
     private static final Pattern PROBE_POSTINGS = Pattern.compile("native-[0-9]+-[0-9]+\\.js");
+    private static final Pattern PROBE_LEMMAS = Pattern.compile("native-[0-9]+-lemmas\\.js");
     private static final int NEED_TIMEOUT_MS = 4000;
     // A capture draws once the WebView has drawn the pager's latest state: when its
     // visual state callback comes (two animation frames later where there is none), or
@@ -715,8 +716,11 @@ public final class HtmlRenderer {
         }
         if (file == null || !file.isFile()) return empty();
         byte[] selected = null;
-        if (PROBE_HOST.equals(host) && PROBE_POSTINGS.matcher(file.getName()).matches()) {
-            selected = ProbePostings.read(file, uri.getRawQuery());
+        String query = uri.getRawQuery();
+        if (PROBE_HOST.equals(host) && query != null) {
+            String name = file.getName();
+            if (PROBE_POSTINGS.matcher(name).matches()) selected = ProbePostings.read(file, query);
+            else if (PROBE_LEMMAS.matcher(name).matches()) selected = ProbePostings.readLemmas(file, query);
         }
         InputStream in = selected == null ? new FileInputStream(file) : new ByteArrayInputStream(selected);
         WebResourceResponse r = new WebResourceResponse(mimeOf(file.getName()), null, in);

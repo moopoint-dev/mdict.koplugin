@@ -799,7 +799,15 @@ function Manager.prefetch(state, dql)
     if not is_web(r) or recent_index(dql, r) then return end
     local renderer = Manager.get(state)
     if not (renderer and renderer.schedule) then return end
-    if r.mdict.search and not last and renderer.max_slots > 1 then delay = Manager.SEARCH_PREFETCH_DELAY end
+    if r.mdict.search and renderer.max_slots > 1 then
+        if not last then
+            delay = Manager.SEARCH_PREFETCH_DELAY
+        elseif last ~= dql.dict_index and renderer.bridge.android then
+            -- The reader is moving through results. Start preparing the next one
+            -- as soon as the current result has been shown.
+            delay = 0
+        end
+    end
     -- with one page, laying out ahead while an MDict result is shown would take its page
     if renderer.max_slots < 2 and dql.mdict_widget then return end
     local avoid = {}

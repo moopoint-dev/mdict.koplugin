@@ -108,7 +108,10 @@
     const foldLookup = options.foldLookup || options.foldSeparators;
     const bounded = foldLookup && (mode === "starts" && lower.endsWith("-") || mode === "ends" && lower.startsWith("-"));
     const comparison = bounded ? "equals" : mode;
-    const lemmas = options.lemmaShard && (mode === "starts" || mode === "equals") ? await load(options.lemmaShard) : null;
+    const lemmas = options.lemmaShard && (mode === "starts" || mode === "equals")
+      ? (mode === "equals" && load.lemmas
+        ? await load.lemmas(options.lemmaShard, options.split && lower.includes(" ") ? lower.split(/\s+/) : [lower])
+        : await load(options.lemmaShard)) : null;
     async function matching(term) {
       term = foldLookup ? foldSeparators(term) : term;
       if (!term) return [];

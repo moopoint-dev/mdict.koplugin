@@ -29,6 +29,7 @@ local monotonic = require("mdict/clock")
 local Bridge = {}
 Bridge.__index = Bridge
 Bridge.exact_probe_postings = "batch"
+Bridge.exact_probe_lemmas = true
 Bridge.cached_probe_files = true
 
 Bridge.NEED_TIMEOUT = 4 -- seconds a request waits for a resource Lua extracts
@@ -337,7 +338,9 @@ end
 function Bridge:_serveFile(slot, req, file, data)
     data = data or (file and file ~= "" and read_file(file))
     if data and req.equals then
-        data = require("renderers/probe_postings").select(data, req.equals) or data
+        local selector = require("renderers/probe_postings")
+        local select = req.lemmas and selector.selectLemmas or selector.select
+        data = select(data, req.equals) or data
     end
     self:_answer(slot, req, data or nil, data and content_type(file))
 end
@@ -362,7 +365,11 @@ function Bridge:_request(slot, req)
     if host == "search-probe.mdict.local" then
         local probe, book, name = path:match("^(/__probe__/%d+/)([1-9]%d*)/([a-z][a-z0-9_%-]*%.js)$")
         if probe then
-            if name:match("^native%-%d+%-%d+%.js$") then req.equals = equals_terms(req.url) end
+            if name:match("^native%-%d+%-lemmas%.js$") then
+                req.equals, req.lemmas = equals_terms(req.url), true
+            elseif name:match("^native%-%d+%-%d+%.js$") then
+                req.equals = equals_terms(req.url)
+            end
             local root = probe == slot.probe_prefix and slot.probe_roots and slot.probe_roots[tonumber(book)]
             if root and root ~= "" then
                 local file = root .. name

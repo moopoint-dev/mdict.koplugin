@@ -12,6 +12,7 @@ local Bridge = {}
 Bridge.__index = Bridge
 Bridge.cached_probe_files = true
 Bridge.exact_probe_postings = "batch"
+Bridge.exact_probe_lemmas = true
 
 local CLASS = "org.koreader.mdict.HtmlRenderer"
 

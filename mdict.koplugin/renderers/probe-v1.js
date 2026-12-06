@@ -40,13 +40,13 @@
     return { primary: fallback.length ? [fallback[0][1]] : [], anagrams: [] };
   }
 
-  function indexLoader(book, url, signal, cacheLimit, exactPostings) {
+  function indexLoader(book, url, signal, cacheLimit, exactPostings, exactLemmas) {
     const wrapper = book.kind === "hkoup" ? "hkoupSearchIndex.put(" : "monokakidoSearch.put(";
     const pending = new Map();
     async function read(name, suffix = "") {
       // These files span queries. Keep their UTF-8 buffers bounded without retaining
       // the substantially larger parsed lemma maps in the WebView.
-      const common = name === "manifest" || name.endsWith("-lemmas");
+      const common = !suffix && (name === "manifest" || name.endsWith("-lemmas"));
       const key = common && book.assetVersion && book.assetVersion + "/" + name;
       const previous = key && assets.get(key);
       if (previous) {
@@ -68,6 +68,22 @@
       return pending.get(name);
     }
     load.phraseHit = phraseHit;
+    if (exactLemmas && book.kind === "monokakido") {
+      load.lemmas = function(name, words) {
+        if (!/^native-[0-9]+-lemmas$/.test(name)) return load(name);
+        let query;
+        try {
+          query = Array.from(new Set(words), word => "equals=" + encodeURIComponent(word)).join("&");
+        } catch (_) {
+          return load(name);
+        }
+        if (query.length > 4096) return load(name);
+        const suffix = "?" + query;
+        const key = name + suffix;
+        if (!pending.has(key)) pending.set(key, read(name, suffix));
+        return pending.get(key);
+      };
+    }
     if (exactPostings && book.kind === "monokakido") {
       const queued = exactPostings === "batch" ? new Map() : null;
       load.equals = function(name, term) {
@@ -157,7 +173,7 @@
         const index = next++;
         const book = args.books[index];
         const load = indexLoader(book, args.resourcePath + (index + 1) + "/", controller.signal,
-          args.cacheBytes, args.exactPostings);
+          args.cacheBytes, args.exactPostings, args.exactLemmas);
         try {
           const manifest = await load("manifest");
           const hasHits = book.kind === "hkoup" ? await hkoup(book, manifest, load) : await monokakido(book, manifest, load);

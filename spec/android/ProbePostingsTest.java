@@ -46,6 +46,30 @@ final class ProbePostingsTest {
         }
     }
 
+    private static void readsOnlyRequestedLemmas() throws Exception {
+        StringBuilder entries = new StringBuilder("monokakidoSearch.put({");
+        for (int i = 0; i < 3000; i++) entries.append("\"entry").append(i).append("\":\"lemma\",");
+        entries.append("\"café\":\"cafe\",\"don’t\":\"do\",\"𠮷\":\"吉\",\"é\":\"e\"});\n");
+        Path file = Files.createTempFile("mdict-lemmas", ".js");
+        try {
+            Files.write(file, entries.toString().getBytes(StandardCharsets.UTF_8));
+            byte[] chosen = ProbePostings.readLemmas(file.toFile(), "equals=caf%C3%A9&equals=%F0%A0%AE%B7&equals=missing");
+            String result = new String(chosen, StandardCharsets.UTF_8);
+            String expected = "monokakidoSearch.put({\"café\":\"cafe\",\"𠮷\":\"吉\"});";
+            if (!result.equals(expected)) throw new AssertionError("Wrong lemma entries: " + result);
+            result = new String(ProbePostings.readLemmas(file.toFile(), "equals=missing"), StandardCharsets.UTF_8);
+            if (!result.equals("monokakidoSearch.put({});")) throw new AssertionError("Unexpected lemma: " + result);
+            if (ProbePostings.readLemmas(file.toFile(), "equals=%zz") != null) throw new AssertionError("Invalid lemma query");
+            Files.write(file, entries.toString().replace("\"é\":\"e\"", "\"\\u00e9\":\"e\"")
+                    .getBytes(StandardCharsets.UTF_8));
+            if (ProbePostings.readLemmas(file.toFile(), "equals=missing") != null) {
+                throw new AssertionError("Escaped keys must use the original file");
+            }
+        } finally {
+            Files.delete(file);
+        }
+    }
+
     public static void main(String[] args) throws Exception {
         String first = "[\"the\",[1,12,7],\"The \\\"word\\\"\"]";
         String second = "[\"the\",[2,13,1]]";
@@ -60,5 +84,6 @@ final class ProbePostingsTest {
         usesFullShard(first + ",[\"other\",[1,7,1],\"\\u01zz\"]");
         usesFullShard(first + ",");
         readsGroupedTerms();
+        readsOnlyRequestedLemmas();
     }
 }

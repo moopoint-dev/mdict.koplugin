@@ -141,6 +141,27 @@ describe("search-result prefetch", function()
         Manager.renderer = previous
         assert(ok, err)
     end)
+
+    it("starts preparing the next Android result once navigation is underway", function()
+        local Manager = require("renderers/manager")
+        local prior = Manager.renderer
+        local delay
+        Manager.renderer = { bridge = { android = true }, max_slots = 3, schedule = function() end,
+            startJob = function(_, _, _, seconds) delay = seconds; return {} end }
+        local first, second = { mdict = { search = {} } }, { mdict = { search = {} } }
+        local ok, err = pcall(function()
+            local dql = { results = { {}, first, second }, dict_index = 1 }
+            Manager.prefetch({}, dql)
+            assert.equal(Manager.SEARCH_PREFETCH_DELAY, delay)
+            dql.mdict_prefetch = nil
+            dql.dict_index = 2
+            Manager.prefetch({}, dql)
+            assert.equal(second, dql.mdict_prefetch.r)
+            assert.equal(0, delay)
+        end)
+        Manager.renderer = prior
+        assert(ok, err)
+    end)
 end)
 
 describe("webview renderer", function()

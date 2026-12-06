@@ -146,6 +146,37 @@ describe("WebView widgets", function()
         w:free()
     end)
 
+    it("starts Kindle page prefetch earlier after a page turn on an ordinary MDX entry", function()
+        local schedule, unschedule, slots = renderer.schedule, renderer.unschedule, renderer.max_slots
+        local kindle = bridge.kindle
+        renderer.schedule = function(delay, fn) UIManager:scheduleIn(delay, fn) end
+        renderer.unschedule = function(fn) UIManager:unschedule(fn) end
+        renderer.max_slots, bridge.kindle = 1, {}
+        local w
+        local ok, err = pcall(function()
+            w = widget_for(entry("long"))
+            local box = w.htmlbox_widget
+            box:_render()
+            assert.equal(0.3, UIManager.delays[box.page_job.step])
+            w:scrollText(1)
+            assert.equal(2, box.page_number)
+            assert.equal(0, UIManager.delays[box.page_job.step])
+            w:scrollText(1)
+            assert.equal(3, box.page_number)
+            assert.truthy(box.page_cache[3])
+            renderer:finishJob(box.page_job)
+            box:_dropPages()
+            box:freeBb()
+            box:_render()
+            assert.equal(0.3, UIManager.delays[box.page_job.step])
+        end)
+        if w then w:free() end
+        UIManager:runTasks()
+        renderer.schedule, renderer.unschedule, renderer.max_slots = schedule, unschedule, slots
+        bridge.kindle = kindle
+        assert(ok, err)
+    end)
+
     it("finds words split by markup, but not across blocks", function()
         local w = widget_for(entry("split"))
         local box = w.htmlbox_widget

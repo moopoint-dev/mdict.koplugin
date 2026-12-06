@@ -182,7 +182,8 @@ function WebHtmlBoxWidget:_render()
     if self.bb then return end
     local n = self.page_number
     -- the way the reader turns pages
-    if self.shown_page and n ~= self.shown_page then self.turn_step = n < self.shown_page and -1 or 1 end
+    local turned = self.shown_page and n ~= self.shown_page
+    if turned then self.turn_step = n < self.shown_page and -1 or 1 end
     self.shown_page = n
     local page = self:_pageBb(n)
     -- the cached page stays clean; highlights go on a copy
@@ -208,8 +209,13 @@ function WebHtmlBoxWidget:_render()
         -- WebView had drawn it is drawn again first
         if not (self.page_job and not self.page_job.done) then
             local stale, shown = self.page_stale[n], self.bb
-            local delay = stale and 0.5 or 0.3
-            if not stale and self.renderer.bridge.android and nxt >= 1 and nxt <= self.page_count then delay = 0.1 end
+            local bridge = self.renderer.bridge
+            -- Kindle keeps its usual delay when opening or redrawing an article. Start
+            -- the next capture immediately after a page turn, using the same browser slot.
+            local early = bridge.android or (bridge.kindle and turned)
+            local capture_ahead = early and nxt >= 1 and nxt <= self.page_count
+                and (not self.page_cache[nxt] or self.page_stale[nxt])
+            local delay = stale and 0.5 or (capture_ahead and 0 or 0.3)
             local job
             job = self.renderer:startJob(function()
                 if stale then return self:_redraw(n) end

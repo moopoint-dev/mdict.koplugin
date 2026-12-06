@@ -20,12 +20,20 @@ ASSETS = (
 
 def allow_probe_postings(compiled):
     # The normal article loader still receives the full shards. The probe may
-    # ask for selected Equals rows or just the existence of a phrase match.
+    # ask for selected Equals rows or lemmas, or just the existence of a phrase match.
     read = b'comparison).map(([, , name]) => load(name))'
     if compiled.count(read) == 1:
         compiled = compiled.replace(
             read, b'comparison).map(([, , name]) => comparison === "equals" && load.equals\n'
                   b'        ? load.equals(name, term) : load(name))',
+        )
+    lemmas = b' ? await load(options.lemmaShard) : null;'
+    if compiled.count(lemmas) == 1:
+        compiled = compiled.replace(
+            lemmas, b'\n'
+                    b'      ? (mode === "equals" && load.lemmas\n'
+                    b'        ? await load.lemmas(options.lemmaShard, options.split && lower.includes(" ") ? lower.split(/\\s+/) : [lower])\n'
+                    b'        : await load(options.lemmaShard)) : null;',
         )
     split = b'    const words = lower.split(/\\s+/);\n'
     if compiled.count(split) == 1:

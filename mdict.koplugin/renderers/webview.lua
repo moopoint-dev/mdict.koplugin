@@ -422,6 +422,7 @@ function WebRenderer:probeSearch(html, files, books, resolve, cached_roots)
         cachedRoots = self.bridge.cached_probe_files and cached_roots or nil,
         workers = self.bridge.cached_probe_files and not self.bridge.kindle and 6 or nil,
         exactPostings = self.bridge.exact_probe_postings,
+        exactLemmas = self.bridge.exact_probe_lemmas,
     }, timeout + 1)
     slot.probe_resource = nil
     if not called or failure then

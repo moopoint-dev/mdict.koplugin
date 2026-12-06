@@ -402,6 +402,75 @@ describe("DevTools bridge", function()
 
     local chromium = os.getenv("MDICT_CHROMIUM")
     local real = chromium and it or pending
+    real("probes Equals using only the word forms requested by the matcher", function()
+        local work = helper.tmpdir("cdp-probe-lemmas")
+        local renderers = helper.root .. "/mdict.koplugin/renderers/"
+        write(work .. "/manifest.js", [=[monokakidoSearch.put({"version":1,"tabs":[
+            ["Word",["equals"],[]],
+            ["Example",["equals"],[],null,null,{"modes":["equals"],"ranges":[["jump","outside","native-0-0"]],
+                "split":true,"lemmaShard":"native-0-lemmas"}]
+        ]});]=])
+        local lemma_file = work .. "/native-0-lemmas.js"
+        local members = [["jumped":"missing","outside":"outside","jumped":"jump"]]
+        local full = 'monokakidoSearch.put({' .. ('"distractor":"none",'):rep(1800) .. members .. '});'
+        write(lemma_file, full)
+        write(work .. "/native-0-0.js", [=[monokakidoSearch.put([["jump",[1,17,4]],["outside",[2,17,4]]]);]=])
+        local assets = {
+            ["probe-v1.js"] = renderers .. "probe-v1.js",
+            ["matcher.js"] = renderers .. "kindle-search/dynamic-search-matcher-3a2eddae.js",
+            ["polyfills.js"] = renderers .. "kindle-search/polyfills.js",
+        }
+        local html = [[<!doctype html><meta charset="utf-8">
+            <script src="/__file__/polyfills.js"></script>
+            <script src="/__file__/probe-v1.js"></script>
+            <script src="/__file__/matcher.js" data-mdict-module="matcher"></script>]]
+        local cdp = assert(Cdp.spawn({ exe = chromium,
+            args = { "--headless", "--no-sandbox", "--remote-debugging-pipe",
+                "--user-data-dir=" .. work .. "/profile", "about:blank" },
+            env = { "HOME=" .. work, "PATH=/usr/bin:/bin" } }))
+        local ok, err = xpcall(function()
+            local bridge = assert(Bridge.new({ cdp = cdp, dpr = 1, decode = Png.decodeInto }))
+            local requested, served = {}, {}
+            local answer = bridge._answer
+            function bridge:_answer(slot, req, data, ctype)
+                if req.url:find("/native-0-lemmas.js", 1, true) then
+                    requested[#requested + 1] = req.url:match("%?(.*)$") or "full"
+                    served[#served + 1] = data
+                end
+                return answer(self, slot, req, data, ctype)
+            end
+            local wr = WebRenderer.new({ bridge = bridge, max_slots = 1 })
+            local extractions = 0
+            local function probe(version, query, cached_roots)
+                local books = { { assetVersion = version, kind = "monokakido", matcher = "matcher", query = query } }
+                return assert(wr:probeSearch(html, assets, books, function(_, member)
+                    if member == "native-0-lemmas" then extractions = extractions + 1 end
+                    return work .. "/" .. member .. ".js"
+                end, cached_roots))["1"]
+            end
+            local selective = bridge.exact_probe_lemmas
+            bridge.exact_probe_lemmas = false
+            assert.is_true(probe(1, "jumped outside jumped"))
+            assert.equal(full, served[1])
+            bridge.exact_probe_lemmas = selective
+            assert.is_true(probe(2, "jumped outside jumped"))
+            assert.equal('monokakidoSearch.put({' .. members .. '});', served[2])
+            local roots = { work .. "/" }
+            assert.is_false(probe(2, "missing outside", roots))
+            assert.equal([[monokakidoSearch.put({"outside":"outside"});]], served[3])
+            local escaped = full:gsub('"jumped":"jump"', '"jump\\u0065d":"jump"')
+            write(lemma_file, escaped)
+            assert.is_true(probe(3, "jumped outside jumped", roots))
+            assert.equal(escaped, served[4])
+            assert.equal(2, extractions)
+            local phrase = "equals=jumped&equals=outside"
+            assert.same({ "full", phrase, "equals=missing&equals=outside", phrase }, requested)
+            wr:close()
+        end, debug.traceback)
+        cdp:close()
+        assert(ok, err)
+    end)
+
     real("switches the visible Chinese script of late HKOUP inline articles", function()
         local work = helper.tmpdir("cdp-hkoup-inline")
         local fs = require("mdict/fs")
