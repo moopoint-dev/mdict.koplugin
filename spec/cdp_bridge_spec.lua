@@ -581,6 +581,71 @@ describe("DevTools bridge", function()
         assert(ok, err)
     end)
 
+    real("restores deep Monokakido results after switching dictionaries in one slot", function()
+        local work = helper.tmpdir("cdp-monokakido-scroll")
+        local fs = require("mdict/fs")
+        local compiled = helper.root .. "/mdict.koplugin/renderers/kindle-search/"
+        write(work .. "/monokakido-search.js", assert(fs.readAll(compiled .. "dynamic-search-f8ab54b7.js")))
+        fs.mkdirp(work .. "/monokakido-search")
+        local function asset(name, value)
+            write(work .. "/monokakido-search/" .. name .. ".js", "monokakidoSearch.put(" .. json.encode(value) .. ");")
+        end
+        local ids, rows = {}, {}
+        for id = 0, 119 do
+            ids[#ids + 1] = id
+            rows[#rows + 1] = { "word " .. id, "example", "Example " .. id }
+        end
+        asset("manifest", { version = 1, stem = "TEST.J", settingsStem = "ALIAS.J", title = "Test", language = "en",
+            rowSize = #rows, tabs = { { "Word", { "equals" } }, { "Example", { "equals" } } } })
+        asset("rows-0", rows)
+        asset("style", ".mk-dynamic-list { overflow-y: auto; } .mk-dynamic-list li { height: 30px; }")
+        write(work .. "/monokakido-search/matcher.js", ([[monokakidoSearch.put({ search: function (tab) {
+            return { primary: tab[0] === "Example" ? %s : [], anagrams: [] };
+        } });]]):format(json.encode(ids)))
+        local cdp = assert(Cdp.spawn({ exe = chromium,
+            args = { "--headless", "--no-sandbox", "--remote-debugging-pipe",
+                "--user-data-dir=" .. work .. "/profile", "about:blank" },
+            env = { "HOME=" .. work, "PATH=/usr/bin:/bin" } }))
+        local ok, err = xpcall(function()
+            local bridge = assert(Bridge.new({ cdp = cdp, dpr = 1, decode = Png.decodeInto, max_slots = 1 }))
+            local wr = WebRenderer.new({ bridge = bridge, max_slots = 1 })
+            local doc = { dict_id = "monokakido-test", cache_root = work, search = "monokakido" }
+            local entry = { html = '<div data-mk-dynamic-command="TEST.J"></div>'
+                    .. '<script src="monokakido-search.js"></script>',
+                search = { kind = "monokakido", query = "word", view = { mode = "equals", scope = 1 } } }
+            local slot = assert(wr:document(doc, 650, 320))
+            assert(wr:setEntry(slot, entry))
+            local function position()
+                local reply = assert(cdp:call("Runtime.evaluate", { returnByValue = true, expression = [[(function () {
+                    var pane = document.querySelector(".mk-dynamic-list");
+                    var top = pane.getBoundingClientRect().top;
+                    var row = Array.prototype.find.call(pane.querySelectorAll("a[data-result-key]"), function (a) {
+                        return a.getBoundingClientRect().bottom > top + 3;
+                    });
+                    return [pane.scrollTop, row.dataset.resultKey, pane.getAttribute("aria-labelledby")];
+                })()]] }, bridge.slots[slot.id].session, 4))
+                assert.is_nil(reply.exceptionDetails)
+                return reply.result.value
+            end
+            for _ = 1, 24 do
+                local moved = assert(wr:op(slot.id, "scrollPane", { direction = 1 }))
+                if moved.searchView then entry.search.view = moved.searchView end
+                if position()[1] > 1600 then break end
+            end
+            local before = position()
+            assert(before[1] > 1600, json.encode(before))
+            local other = assert(wr:document({ dict_id = "other", cache_root = work }, 650, 320))
+            assert.equal(slot.id, other.id)
+            assert(wr:setEntry(other, { html = "<p>A result from another dictionary</p>" }))
+            slot = assert(wr:document(doc, 650, 320))
+            assert(wr:setEntry(slot, entry))
+            assert.same(before, position())
+            wr:close()
+        end, debug.traceback)
+        cdp:close()
+        assert(ok, err)
+    end)
+
     real("lays out and draws entries in a real browser", function()
         local work = helper.tmpdir("cdp-real")
         local root = work .. "/res"
@@ -601,8 +666,14 @@ describe("DevTools bridge", function()
         local slot, err = wr:document({ dict_id = "d1", cache_root = root, stylesheets = { "d.css" } }, 600, 400)
         assert.truthy(slot, err)
         -- what the browser can read, from the pager (see Manager.documentSheets)
-        assert.is_true(wr.has_round)
-        assert.is_true(wr.has_selectors)
+        local capabilities = assert(cdp:call("Runtime.evaluate", { returnByValue = true, expression = [=[[
+            CSS.supports("width", "round(nearest, 1px, 1px)"),
+            (function () {
+                try { document.querySelector(":is(a):where(b):not(c, d)"); return true; }
+                catch (error) { return false; }
+            })()
+        ]]=] }, bridge.slots[slot.id].session))
+        assert.same(capabilities.result.value, { wr.has_round, wr.has_selectors })
         local r = assert(wr:setEntry(slot, { html = '<p class="big">' .. string.rep("Word ", 200)
             .. '</p><img src="img/later.svg"><img src="img/missing.png">', writing = "horizontal" }))
         assert.truthy(r.pages > 1)

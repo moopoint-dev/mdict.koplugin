@@ -1961,6 +1961,27 @@
     await frame();
   }
 
+  async function restoreMonokakidoRows(base, command, entry, view) {
+    if (!view || !view.scroll || !view.rows) return;
+    var key = command ? ":monokakido-search" : entry.dataset.mkSearchRoute || entry.dataset.mkSearchQuery;
+    if (!key) return;
+    // The export records the row count when an article link is followed.
+    // Supply the same return state when KOReader rebuilds the list after a dictionary switch.
+    try {
+      var source = await withTimeout(fetch(new URL("manifest.js", base)).then(function (response) {
+        return response.ok ? response.text() : "";
+      }), 1500);
+      var match = source && /^\s*monokakidoSearch\.put\(([\s\S]*)\);\s*$/.exec(source.replace(/\0+$/, ""));
+      if (!match) return;
+      var manifest = JSON.parse(match[1]);
+      var storageKey = "monokakido-return:" + (manifest.settingsStem || manifest.stem) + "/" + key;
+      var returns = {};
+      returns[storageKey] = view;
+      try { history.replaceState({ monokakidoReturns: returns }, ""); }
+      catch (e) { sessionStorage.setItem(storageKey, JSON.stringify(view)); }
+    } catch (e) { /* use the export's normal restoration if the manifest or storage is unavailable */ }
+  }
+
   async function openSearch(zoom, search, reused) {
     if (search.kind === "monokakido") {
       var command = zoom.querySelector("[data-mk-dynamic-command]");
@@ -1978,6 +1999,7 @@
         if (view) sessionStorage.setItem("monokakido-search:" + stem, JSON.stringify(view));
       } catch (e) { /* restore the controls after mounting */ }
       var base = new URL("monokakido-search/search.js", document.baseURI).href;
+      await restoreMonokakidoRows(base, command, entry, view);
       var ready = await window.monokakidoSearch.mount(base, { command: command, entry: entry,
         body: command || entry, query: search.query, required: true });
       if (!ready) throw new Error("Could not open Monokakido search results");
@@ -2033,8 +2055,9 @@
       var buttons = Array.prototype.slice.call(panel.querySelectorAll(".mk-search-tablist > button"));
       var scope = buttons.findIndex(function (button) { return button.getAttribute("aria-selected") === "true"; });
       var exactCase = panel.querySelector('.mk-dynamic-pattern-case input');
+      var rows = pane && pane.matches(".mk-dynamic-list") ? pane.querySelectorAll("a[data-result-key]").length : 0;
       return { stem: panel.parentElement.getAttribute("data-mk-dynamic-stem"), mode: panel.getAttribute("data-mode"),
-               scope: scope, exactCase: exactCase ? exactCase.checked : false, scroll: scroll };
+               scope: scope, exactCase: exactCase ? exactCase.checked : false, scroll: scroll, rows: rows, query: panel.dataset.query };
     }
     var tab = zoom.querySelector('.hkoup-search nav > button[aria-selected="true"]');
     return { tab: tab && tab.value, scroll: scroll };
