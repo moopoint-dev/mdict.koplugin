@@ -178,8 +178,8 @@ function WebScrollWidget:_flashTurn(before)
 end
 
 function WebScrollWidget:scrollText(direction)
-    if self.htmlbox_widget.mode == "search" then
-        return self.htmlbox_widget:scrollSearch(direction)
+    if self.htmlbox_widget.scrollable then
+        return self.htmlbox_widget:scrollPane(direction)
     end
     local before = self.htmlbox_widget.page_number
     ScrollHtmlWidget.scrollText(self, direction)
@@ -187,12 +187,12 @@ function WebScrollWidget:scrollText(direction)
 end
 
 function WebScrollWidget:onScrollUp()
-    if self.htmlbox_widget.mode == "search" then return self:scrollText(-1) end
+    if self.htmlbox_widget.scrollable then return self:scrollText(-1) end
     return ScrollHtmlWidget.onScrollUp(self)
 end
 
 function WebScrollWidget:onScrollDown()
-    if self.htmlbox_widget.mode == "search" then return self:scrollText(1) end
+    if self.htmlbox_widget.scrollable then return self:scrollText(1) end
     return ScrollHtmlWidget.onScrollDown(self)
 end
 

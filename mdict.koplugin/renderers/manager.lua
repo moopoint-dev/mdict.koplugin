@@ -71,6 +71,7 @@ local function kindle_bridge(state)
         screen = scr and { w = scr:getWidth(), h = scr:getHeight() },
         dpr = dpr,
         log = info_log,
+        storage_dir = require("datastorage"):getSettingsDir() .. "/mdict-storage",
     })
     if bridge then bridge.zoom = ratio / dpr end
     return bridge, err
@@ -160,7 +161,10 @@ function Manager.get(state)
         max_slots = bridge.max_slots,
         resolve = function(dict_id, path)
             local d = state.library and state.library:byId(dict_id)
-            return d and d:resource(path)
+            if not d then return end
+            local file = d:resource(path)
+            if bridge.compat_scripts then return require("renderers/kindle_search").file(path, file, d.res_dir) end
+            return file
         end,
         schedule = function(seconds, fn) UIManager:scheduleIn(seconds, fn) end,
         unschedule = function(fn) UIManager:unschedule(fn) end,
@@ -212,6 +216,7 @@ function Manager.disable(reason)
 end
 
 function Manager.shutdown()
+    Manager.stopSound()
     local r = Manager.renderer
     Manager.renderer = nil
     if r then
@@ -224,14 +229,21 @@ function Manager.shutdown()
 end
 
 -- A bridge that can play audio: the renderer's, or one of its own when the WebView is off.
-local function audio_bridge(state)
-    local r = Manager.get(state)
+local function audio_bridge()
+    local r = Manager.renderer
     if r and r.bridge.playAudio then return r.bridge end
     if Manager.audio_bridge then return Manager.audio_bridge end
     local AndroidBridge = require("renderers/android_bridge")
-    if not AndroidBridge.isAvailable() then return nil end
-    Manager.audio_bridge = AndroidBridge.new(plugin_dir() .. "/android/mdict-bridge.dex")
-    return Manager.audio_bridge
+    local player, err
+    if AndroidBridge.isAvailable() then
+        player, err = AndroidBridge.new(plugin_dir() .. "/android/mdict-bridge.dex")
+    else
+        local Device = require("device")
+        if not (Device.isKindle and Device:isKindle()) then return nil end
+        player, err = require("renderers/kindle_audio").new(plugin_dir() .. "/kindle/ffmpeg")
+    end
+    Manager.audio_bridge = player
+    return player, err
 end
 
 -- Sounds a dictionary has on the web (see playSound) are downloaded once, into the cache.
@@ -269,8 +281,15 @@ function Manager.playSound(state, dict_title, path, sources)
     local Html = require("mdict/html")
     local d = state.library and state.library:byTitle(dict_title)
     if not d then return nil end
-    local bridge = audio_bridge(state)
-    if not bridge then return nil, _("Dictionary sounds can only be played on Android.") end
+    local bridge, player_error = audio_bridge()
+    if not bridge then return nil, player_error or _("Dictionary audio is unavailable on this device.") end
+    Manager.stopSound()
+    local function play(file)
+        logger.dbg("MDict: playing", file)
+        local ok, err = bridge:playAudio(file)
+        if ok then Manager.sound_bridge = bridge end
+        return ok, err
+    end
     local missing, speex, web
     for _, src in ipairs(sources or { path }) do
         if src:find("^[Hh][Tt][Tt][Pp][Ss]?://") then
@@ -282,10 +301,7 @@ function Manager.playSound(state, dict_title, path, sources)
             else
                 local file = d:resource(p)
                 if file then
-                    logger.dbg("MDict: playing", file)
-                    Manager.sound_bridge = bridge
-                    bridge:playAudio(file)
-                    return true
+                    return play(file)
                 end
                 missing = missing or p
             end
@@ -295,28 +311,29 @@ function Manager.playSound(state, dict_title, path, sources)
         local name = web:gsub("^%a+://", ""):gsub("[?#].*$", ""):gsub("[^%w%.%-]", "_"):sub(-120)
         local file = d.cache_dir .. "/sounds/" .. d.id .. "/" .. name
         local fs = require("mdict/fs")
-        if fs.isFile(file) then
-            Manager.sound_bridge = bridge
-            bridge:playAudio(file)
-            return true
-        end
+        if fs.isFile(file) then return play(file) end
+        local token = {}
+        Manager.pending_sound = token
         require("ui/network/manager"):runWhenOnline(function()
+            if Manager.pending_sound ~= token then return end
             local ok, err = download(web, file)
+            if Manager.pending_sound ~= token then return end
+            Manager.pending_sound = nil
+            local played
             if ok then
-                logger.dbg("MDict: playing", web)
-                Manager.sound_bridge = bridge
-                bridge:playAudio(file)
+                played, err = play(file)
             else
                 logger.warn("MDict: cannot download", web, err)
+                err = T(_("Could not download the sound: %1"), err)
+            end
+            if not played and err then
                 local Notification = require("ui/widget/notification")
-                require("ui/uimanager"):show(Notification:new{
-                    text = T(_("Could not download the sound: %1"), err),
-                })
+                require("ui/uimanager"):show(Notification:new{ text = err })
             end
         end)
-        return true
+        return Manager.pending_sound == token or Manager.sound_bridge == bridge
     end
-    if speex then return nil, _("This sound is in the Speex format, which Android cannot play.") end
+    if speex then return nil, _("Dictionary audio in Speex format is unsupported.") end
     return nil, T(_("Sound not found in the dictionary: %1"), missing or path)
 end
 
@@ -324,8 +341,14 @@ end
 -- or closed).
 function Manager.stopSound()
     local bridge = Manager.sound_bridge
-    Manager.sound_bridge = nil
+    Manager.sound_bridge, Manager.pending_sound = nil, nil
     if bridge and bridge.stopAudio then pcall(bridge.stopAudio, bridge) end
+end
+
+function Manager.audioState()
+    local r = Manager.renderer
+    local bridge = Manager.sound_bridge or (r and r.bridge.audioState and r.bridge) or Manager.audio_bridge
+    if bridge and bridge.audioState then return bridge:audioState() end
 end
 
 --- Text KOReader appended to a result's definition (the "(query : word)" footer).
@@ -551,7 +574,7 @@ function Manager.widget(state, dql, r, opts)
         doc = {
             dict_id = d.id,
             search = search and search.kind,
-            search_template = renderer.bridge.android and search and search.kind == "hkoup" and d.search_command
+            search_template = search and search.kind == "hkoup" and d.search_command
                 and (tostring(d.search_command) .. "\0" .. body) or nil,
             cache_root = d.res_dir,
             stylesheets = linked,
@@ -565,6 +588,7 @@ function Manager.widget(state, dql, r, opts)
         entry = {
             html = body,
             search = search,
+            article_link = r.mdict.article_link,
             inline_article = search and function(href)
                 local html = Search.inlineArticle(d, href)
                 if not html then return end
@@ -592,6 +616,8 @@ function Manager.widget(state, dql, r, opts)
         flash_turns = settings.flash_page_turns and Device:hasEinkScreen() or false,
         grey_pages = Device:hasEinkScreen() and not (Device.hasColorScreen and Device:hasColorScreen()) or false,
         html_link_tapped_callback = function(link)
+            local sound = require("mdict/html").soundPath(link.uri)
+            if sound and state.playSound then return state.playSound(dql.dictionary, sound, link.sources) end
             dql.html_dictionary_link_tapped_callback(dql.dictionary, link)
         end,
         on_clear_search = function()
@@ -627,7 +653,7 @@ end
 Manager.PREFETCH_DELAY = 0.3 -- seconds after a result is shown
 -- after a popup opens, so that the popup's own first refresh comes first
 Manager.FIRST_PREFETCH_DELAY = 1
-Manager.ANDROID_SEARCH_PREFETCH_DELAY = 0.5
+Manager.SEARCH_PREFETCH_DELAY = 0.5
 Manager.RECENT_SEARCH_RESULTS = 2
 
 local function release_widget(w)
@@ -771,10 +797,7 @@ function Manager.prefetch(state, dql)
     if not is_web(r) or recent_index(dql, r) then return end
     local renderer = Manager.get(state)
     if not (renderer and renderer.schedule) then return end
-    if r.mdict.search then
-        if not (renderer.bridge.android and renderer.max_slots > 1) then return end
-        if not last then delay = Manager.ANDROID_SEARCH_PREFETCH_DELAY end
-    end
+    if r.mdict.search and not last and renderer.max_slots > 1 then delay = Manager.SEARCH_PREFETCH_DELAY end
     -- with one page, laying out ahead while an MDict result is shown would take its page
     if renderer.max_slots < 2 and dql.mdict_widget then return end
     local avoid = {}

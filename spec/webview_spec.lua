@@ -108,6 +108,32 @@ describe("HKOUP launchers", function()
     end)
 end)
 
+describe("search-result prefetch", function()
+    it("prepares the next search result while the Kindle browser slot is available", function()
+        local Manager = require("renderers/manager")
+        local previous = Manager.renderer
+        local count = 0
+        local renderer = { bridge = { kindle = {} }, max_slots = 1, schedule = function() end }
+        function renderer:startJob()
+            count = count + 1
+            return {}
+        end
+        local page = { mdict = { search = { kind = "hkoup" } } }
+        local dql = { results = { {}, page }, dict_index = 1 }
+        Manager.renderer = renderer
+        local ok, err = pcall(function()
+            Manager.prefetch({}, dql)
+            assert.equal(1, count)
+            assert.equal(page, dql.mdict_prefetch.r)
+            local shown = { results = { page, page }, dict_index = 1, mdict_widget = {} }
+            Manager.prefetch({}, shown)
+            assert.equal(1, count)
+        end)
+        Manager.renderer = previous
+        assert(ok, err)
+    end)
+end)
+
 describe("webview renderer", function()
     it("loads a document, serves resources and renders pages", function()
         local bridge = fake_bridge()

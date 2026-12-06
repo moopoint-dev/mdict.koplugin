@@ -447,6 +447,15 @@ function Integration.installWidgetHooks()
     local orig_close = DictQuickLookup.onCloseWidget
     local orig_paint = DictQuickLookup.paintTo
     local orig_lookup_input = DictQuickLookup.onLookupInputWord
+    local orig_add_query = DictQuickLookup.addQueryWordToResult
+
+    if orig_add_query then
+        DictQuickLookup.addQueryWordToResult = function(dql, ...)
+            local r = DictTabs.result(dql)
+            if r and r.mdict and r.mdict.article_link then return end
+            return orig_add_query(dql, ...)
+        end
+    end
 
     if orig_lookup_input then
         DictQuickLookup.onLookupInputWord = function(dql, ...)

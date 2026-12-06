@@ -29,6 +29,7 @@ local monotonic = require("mdict/clock")
 local Bridge = {}
 Bridge.__index = Bridge
 Bridge.exact_probe_postings = "batch"
+Bridge.cached_probe_files = true
 
 Bridge.NEED_TIMEOUT = 4 -- seconds a request waits for a resource Lua extracts
 Bridge.SETUP_TIMEOUT = 30
@@ -99,6 +100,7 @@ end
 --   cast_wait: seconds to wait for a screencast frame first (default CAST_WAIT)
 --   close_grace: seconds the browser gets to close before it is terminated (default 3)
 --   load_timeout, op_timeout: seconds the renderer waits for a document and an op (its defaults)
+--   storage_dir: save dictionary localStorage here for a temporary browser profile (optional)
 --   log(...): debug messages (optional)
 -- Returns the bridge, or nil and an error.
 function Bridge.new(opts)
@@ -115,6 +117,7 @@ function Bridge.new(opts)
         cast_wait = opts.cast_wait or Bridge.CAST_WAIT,
         close_grace = opts.close_grace or 3,
         watch = opts.watch,
+        storage = opts.storage_dir and require("renderers/cdp_storage").new(opts.storage_dir),
         next_watch = 0,
         slots = {},
         sessions = {}, -- sessionId -> slot
@@ -194,6 +197,13 @@ function Bridge:_setup(slot_id)
         local ok, e = self.cdp:call(c[1], c[2], sid, Bridge.SETUP_TIMEOUT)
         if not ok then return nil, e end
     end
+    if self.storage then
+        local ok, e = self.cdp:call("DOMStorage.enable", nil, sid, Bridge.SETUP_TIMEOUT)
+        if not ok then
+            self.log("dictionary storage unavailable:", e)
+            self.storage = nil
+        end
+    end
     -- Fetch needs the network service; Chromium 75 on Kindles runs without it
     local ok = self.cdp:call("Fetch.enable", { patterns = { { urlPattern = "*" } } }, sid, Bridge.SETUP_TIMEOUT)
     if ok then
@@ -242,7 +252,9 @@ function Bridge:load(slot_id, base, html, root, files_json)
         return
     end
     slot.host = base:match("^https://([^/]+)/") or ""
+    if self.storage then html = self.storage:restore(slot.host, html) end
     slot.root, slot.doc = root or "", html
+    slot.probe_roots, slot.probe_prefix = nil, nil
     slot.files = files_json and files_json ~= "" and json.decode(files_json) or {}
     slot.loading = true
     self:_cmd("Page.navigate", { url = base .. "__pager__.html" }, slot.session, function(r, err)
@@ -260,6 +272,12 @@ function Bridge:call(slot_id, id, op, args)
         self:_emit({ ev = "error", slot = slot_id, id = id, msg = "slot not open" })
         return
     end
+    if op == "probe" and slot.host == "search-probe.mdict.local" then
+        local probe = json.decode(args or "{}")
+        slot.probe_roots, slot.probe_prefix = probe.cachedRoots, probe.resourcePath
+        probe.cachedRoots = nil
+        args = json.encode(probe)
+    end
     local expr = string.format("KOBridge._args[%d]=%s;MDict[%s](%d)", id, json.encode(args or "{}"),
         json.encode(op), id)
     self:_cmd("Runtime.evaluate", { expression = expr }, slot.session, function(r, err)
@@ -274,7 +292,8 @@ end
 -- Answers an intercepted request with a file's contents (data), 404 without them, or fails
 -- it (req.abort).
 function Bridge:_answer(slot, req, data, ctype)
-    if self.browser_major == 75 and ctype == "text/javascript; charset=utf-8" and req.resource and data then
+    if self.browser_major and self.browser_major < 85 and ctype == "text/javascript; charset=utf-8"
+            and req.resource and data then
         data = require("renderers/kindle_search").script(req.resource, data)
     end
     local status = data and "200" or "404"
@@ -315,8 +334,8 @@ local function content_type(path)
     return t
 end
 
-function Bridge:_serveFile(slot, req, file)
-    local data = file and file ~= "" and read_file(file)
+function Bridge:_serveFile(slot, req, file, data)
+    data = data or (file and file ~= "" and read_file(file))
     if data and req.equals then
         data = require("renderers/probe_postings").select(data, req.equals) or data
     end
@@ -340,8 +359,17 @@ function Bridge:_request(slot, req)
     local rel = path:gsub("^/+", "")
     if rel == "" or rel:find("..", 1, true) then return self:_answer(slot, req, nil) end
     req.resource = rel
-    if host == "search-probe.mdict.local" and rel:match("^__probe__/%d+/%d+/native%-%d+%-%d+%.js$") then
-        req.equals = equals_terms(req.url)
+    if host == "search-probe.mdict.local" then
+        local probe, book, name = path:match("^(/__probe__/%d+/)([1-9]%d*)/([a-z][a-z0-9_%-]*%.js)$")
+        if probe then
+            if name:match("^native%-%d+%-%d+%.js$") then req.equals = equals_terms(req.url) end
+            local root = probe == slot.probe_prefix and slot.probe_roots and slot.probe_roots[tonumber(book)]
+            if root and root ~= "" then
+                local file = root .. name
+                local data = read_file(file)
+                if data then return self:_serveFile(slot, req, file, data) end
+            end
+        end
     end
     local file = slot.root ~= "" and (slot.root .. "/" .. rel) or nil
     local f = file and io.open(file, "rb")
@@ -479,6 +507,8 @@ function Bridge:_handle(m)
         if id then
             self:_emit('{"ev":"done","slot":' .. slot.id .. ',"id":' .. id .. ',"r":' .. (r ~= "" and r or "null") .. "}")
         end
+    elseif slot and self.storage and method and method:sub(1, 11) == "DOMStorage." then
+        self.storage:changed(method:sub(12), p)
     elseif method == "Fetch.requestPaused" and slot then
         self:_request(slot, { id = p.requestId, url = p.request and p.request.url or "",
             navigation = p.resourceType == "Document" and p.frameId == slot.target })
@@ -591,6 +621,7 @@ function Bridge:close(slot_id)
     if not slot then return end
     -- the page stays (Kindles cannot create another): only its document goes
     slot.doc, slot.files, slot.loading = "", {}, false
+    slot.probe_roots, slot.probe_prefix = nil, nil
     if slot.cap or slot.casting then self:_endCast(slot, false) end
     for rid, n in pairs(self.needs) do
         if n.slot == slot then

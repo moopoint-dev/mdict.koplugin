@@ -78,9 +78,14 @@ describe("integration", function()
         assert.equal("the capital", result.word)
         assert.equal("the capital", result.mdict.search.query)
         assert.truthy(result.mdict.html:find("data-hkoup-search-command", 1, true))
+        assert.is_nil(result.mdict.article_link)
         local regular = rd:startSdcv("the capital", { "HKOUP Search" }, true)
         assert.equal("the capitalism", regular[1].word)
         assert.is_nil(regular[1].mdict.search)
+        rd:onHtmlDictionaryLinkTapped("HKOUP Search", { uri = "entry://the%20capitalism" })
+        local linked = rd.shown.results[1].mdict
+        assert.equal("the capitalism", linked.key)
+        assert.is_true(linked.article_link)
     end)
 
     it("passes a typed Monokakido pattern verbatim and opens keyed search launchers", function()
@@ -168,6 +173,21 @@ describe("integration", function()
         local result = rd.shown.results[1]
         assert.equal("example-1", result.mdict.anchor)
         assert.truthy(result.mdict.html:find('id="example-1"', 1, true))
+    end)
+
+    it("keeps the query footer for lookups and skips it for linked articles", function()
+        local mono = lib:byTitle("Monokakido Search")
+        rd:onHtmlDictionaryLinkTapped(mono.title, { uri = "entry://cheap" })
+        local linked = rd.shown.results[1]
+        local direct = rd:startSdcv("cheap", { mono.title }, false)[1]
+        local function with_footer(result)
+            local popup = DictQuickLookup:new({ results = { result }, word = "cheap",
+                definition = result.definition, is_html = true })
+            popup:addQueryWordToResult()
+            return popup.definition
+        end
+        assert.equal(linked.definition, with_footer(linked))
+        assert.equal(direct.definition .. "<br/>_______<br/>(query : cheap)", with_footer(direct))
     end)
 
     it("keeps the launcher for native lookup and links that target only a launcher", function()

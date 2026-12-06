@@ -43,11 +43,20 @@ fi
 shim=mdict.koplugin/kindle/kindle_shim.so
 [ -f "$shim" ] || { echo "missing $shim: run kindle/build.sh" >&2; exit 1; }
 
+# Keep the decoder's corresponding source beside the install ZIP.
+decoder=mdict.koplugin/kindle/ffmpeg
+[ -x "$decoder" ] || { echo "missing executable $decoder: run kindle/build-audio.sh" >&2; exit 1; }
+audio_source=dist/ffmpeg-7.1.6.tar.xz
+if [ ! -f "$audio_source" ]; then
+    MDICT_FFMPEG_SOURCE_ONLY=1 sh kindle/build-audio.sh
+fi
+
 mkdir -p dist
 out="dist/mdict.koplugin-$version.zip"
 rm -f "$out"
 zip -qr -X "$out" mdict.koplugin -x '*/.*' -x '*.orig'
 echo "$out"
+echo "$audio_source"
 
 tool="dist/koidx-$version.zip"
 rm -f "$tool"

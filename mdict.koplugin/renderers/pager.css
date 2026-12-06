@@ -47,7 +47,8 @@ body.mdict-slices.mdict-vertical #mdict-content { width: auto; height: var(--mdi
 #mdict-zoom .mk-search-shortcut,
 body.mdict-search #mdict-zoom .hkoup-search[data-hkoup-search-command] > form,
 body.mdict-search #mdict-zoom .mk-dynamic-panel > form { display: none !important; }
-body.mdict-search #mdict-content { columns: auto; }
+body.mdict-search #mdict-content,
+body.mdict-topic #mdict-content { columns: auto; }
 .mdict-inline-source { display: none !important; }
 #mdict-inline-article { display: block; overflow: auto; }
 mdict-article-body { display: block; }
@@ -72,8 +73,10 @@ body.mdict-search #mdict-zoom .mk-dynamic-mode-menu { top: 0; }
 body.mdict-search #mdict-zoom .mk-dynamic-mode-menu > button {
   min-height: 2.2rem; padding-top: .25rem; padding-bottom: .25rem;
 }
-body.mdict-search #mdict-zoom .hkoup-word-index { grid-template-columns: minmax(0, 1fr) auto; }
-body.mdict-search #mdict-zoom .hkoup-word-letters {
+body.mdict-search #mdict-zoom .hkoup-word-index,
+body.mdict-topic #mdict-zoom .hkoup-word-index { grid-template-columns: minmax(0, 1fr) auto; }
+body.mdict-search #mdict-zoom .hkoup-word-letters,
+body.mdict-topic #mdict-zoom .hkoup-word-letters {
   display: grid;
   grid-auto-flow: column;
   grid-auto-columns: 1.3rem;

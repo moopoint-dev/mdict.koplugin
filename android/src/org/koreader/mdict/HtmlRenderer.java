@@ -33,6 +33,7 @@ import java.io.FileInputStream;
 import java.io.InputStream;
 import java.net.URI;
 import java.nio.ByteBuffer;
+import java.nio.charset.StandardCharsets;
 import java.util.HashMap;
 import java.util.Locale;
 import java.util.Map;
@@ -90,6 +91,8 @@ public final class HtmlRenderer {
 
     private final Activity activity;
     private final Handler ui;
+    private final boolean compatScripts;
+    private final byte[] browserVersion;
     private final LinkedBlockingQueue<byte[]> events = new LinkedBlockingQueue<byte[]>();
     private final ConcurrentHashMap<Integer, ArrayBlockingQueue<String>> needs =
             new ConcurrentHashMap<Integer, ArrayBlockingQueue<String>>();
@@ -144,12 +147,26 @@ public final class HtmlRenderer {
     public HtmlRenderer(Activity activity) {
         this.activity = activity;
         this.ui = new Handler(Looper.getMainLooper());
+        String version = "";
+        if (Build.VERSION.SDK_INT >= 26) {
+            android.content.pm.PackageInfo pkg = WebView.getCurrentWebViewPackage();
+            if (pkg != null && pkg.versionName != null) version = pkg.versionName;
+        }
+        Matcher major = Pattern.compile("^(\\d+)\\.").matcher(version);
+        int number = major.find() ? Integer.parseInt(major.group(1)) : 0;
+        this.browserVersion = Integer.toString(number).getBytes(StandardCharsets.UTF_8);
+        this.compatScripts = number == 0 || number < 85;
         // for the log: WebViews release memory when the system asks for it
         activity.registerComponentCallbacks(new ComponentCallbacks2() {
             @Override public void onTrimMemory(int level) { Log.i(TAG, "trim memory " + level); }
             @Override public void onLowMemory() { Log.i(TAG, "low memory"); }
             @Override public void onConfigurationChanged(Configuration c) { }
         });
+    }
+
+    /** Chromium's major version, for choosing compatible dictionary scripts. */
+    public byte[] browserVersion() {
+        return browserVersion;
     }
 
     /** 2: playAudio/stopAudio. 3: audioState. */
@@ -269,6 +286,7 @@ public final class HtmlRenderer {
         v.setFocusable(false);
         WebSettings ws = v.getSettings();
         ws.setJavaScriptEnabled(true);
+        ws.setDomStorageEnabled(true); // dictionary settings and search state are scoped to the synthetic origin
         ws.setAllowFileAccess(false);
         ws.setAllowContentAccess(false);
         ws.setGeolocationEnabled(false);
@@ -689,7 +707,11 @@ public final class HtmlRenderer {
             } else {
                 file = new File(s.cacheRoot, rel);
             }
-            if (file == null || !file.isFile()) file = request(s, rel);
+            // Older engines may need a compiled copy of the original script.
+            if (file == null || !file.isFile() || (compatScripts && !PROBE_HOST.equals(host)
+                    && rel.toLowerCase(Locale.ROOT).endsWith(".js"))) {
+                file = request(s, rel);
+            }
         }
         if (file == null || !file.isFile()) return empty();
         byte[] selected = null;
@@ -706,6 +728,7 @@ public final class HtmlRenderer {
         }
         return r;
     }
+
 
     /** Asks Lua to extract a resource, waiting on this request thread for the answer. */
     private File request(Slot s, String rel) {

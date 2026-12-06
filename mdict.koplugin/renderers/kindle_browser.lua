@@ -266,7 +266,7 @@ function KB.decode(data, ptr, w, h, extra)
     return true, grey
 end
 
---- Starts the browser as a renderer bridge. opts: shim, screen ({ w, h }), dpr, log(...),
+--- Starts the browser as a renderer bridge. opts: shim, screen ({ w, h }), dpr, log(...), storage_dir,
 -- config (instead of kindleConfig, for tests), decode (instead of KB.decode), watch (instead of
 -- KB.watch; false for none).
 -- Returns the bridge, or nil and an error.
@@ -296,6 +296,7 @@ function KB.bridge(opts)
         screencast = KB.SCREENCAST,
         decode = opts.decode or KB.decode,
         log = opts.log,
+        storage_dir = opts.storage_dir,
         -- a single core at 1 GHz: a large dictionary's first entry can take seconds
         cast_wait = KB.CAST_WAIT, capture_wait = KB.CAPTURE_WAIT,
         load_timeout = KB.LOAD_TIMEOUT, op_timeout = KB.OP_TIMEOUT,

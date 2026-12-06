@@ -47,6 +47,26 @@ local function fake_cdp(answers)
 end
 
 describe("DevTools bridge", function()
+    it("restores local dictionary settings when a fresh browser loads the same origin", function()
+        local Storage = require("renderers/cdp_storage")
+        local root = helper.tmpdir("cdp-prefs")
+        local storage = Storage.new(root)
+        local host, html = "dict-123a.mdict.local", "<head></head>"
+        local area = { securityOrigin = "https://" .. host, isLocalStorage = true }
+        assert.equal(html, storage:restore(host, html))
+        storage:changed("domStorageItemAdded", { storageId = area, key = "direction", newValue = "</script>" })
+        storage:changed("domStorageItemAdded", { storageId = { securityOrigin = area.securityOrigin },
+            key = "query", newValue = "should stay in this session" })
+        storage = Storage.new(root)
+        assert.equal(html, storage:restore("other-456b.mdict.local", html))
+        local restored = storage:restore(host, html)
+        assert.truthy(restored:find("direction", 1, true))
+        assert.falsy(restored:find("should stay in this session", 1, true))
+        assert.falsy(restored:find("</script>.*</script>"))
+        storage:changed("domStorageItemsCleared", { storageId = area })
+        assert.equal(html, Storage.new(root):restore(host, html))
+    end)
+
     it("keeps each book's settings when substituting the Monokakido runtime", function()
         local manifest = require("renderers/kindle-search/manifest")
         local Compat = require("renderers/kindle_search")
@@ -74,6 +94,15 @@ describe("DevTools bridge", function()
             assert.equal(custom, Compat.script(path, custom))
             local invalid = pack('{"stem":"DAIJIRIN2.J","vertical":"true"}')
             assert.equal(invalid, Compat.script(path, invalid))
+            local root = helper.tmpdir("android-compat")
+            local original = root .. "/" .. path
+            write(original, pack('{"stem":"OALEJD.E","vertical":false}'))
+            local compiled = Compat.file(path, original, root)
+            assert.truthy(compiled ~= original)
+            assert.equal(english, require("mdict/fs").readAll(compiled))
+            assert.equal(compiled, Compat.file(path, original, root))
+            write(original, custom)
+            assert.equal(original, Compat.file(path, original, root))
         end)
         manifest[path] = previous
         assert(ok, err)
@@ -131,7 +160,7 @@ describe("DevTools bridge", function()
         local last = cdp.sent[#cdp.sent]
         assert.equal("i6", last.params.interceptionId)
         assert.truthy(require("mdict/base64").decode(last.params.rawResponse):find("image/png.*\r\n\r\nPNGDATA$"))
-        -- Script substitution works for cached resources too, only on Chromium 75
+        -- Script substitution works for cached resources too, on older Chromium
         -- and only when the dictionary's own script matches the recorded revision.
         local manifest = require("renderers/kindle-search/manifest")
         local source = "settings?.query;"
@@ -204,6 +233,20 @@ describe("DevTools bridge", function()
         local malformed = shard:gsub("1,1,1", "1,01,1", 1)
         write(path, malformed)
         assert.equal(malformed, serve("search-probe.mdict.local"))
+
+        write(path, shard)
+        bridge.slots = { [1] = slot }
+        bridge.pending = {}
+        bridge:call(1, 8, "probe", json.encode({ cachedRoots = { root .. "/" }, resourcePath = "/__probe__/12/" }))
+        assert.falsy(cdp.sent[#cdp.sent].params.expression:find(root, 1, true))
+        bridge:_request(slot, { id = "cached", url = "https://search-probe.mdict.local"
+            .. "/__probe__/12/1/native-1-0.js?equals=caf%C3%A9%20%26%20tea" })
+        assert.equal(0, #bridge.outbox)
+        local response = require("mdict/base64").decode(cdp.sent[#cdp.sent].params.rawResponse)
+        assert.equal(expected, response:match("\r\n\r\n(.*)$"))
+        bridge:_request(slot, { id = "old", url = "https://search-probe.mdict.local/__probe__/11/1/native-1-0.js" })
+        local old = json.decode(table.remove(bridge.outbox, 1))
+        assert.equal("__probe__/11/1/native-1-0.js", old.path)
     end)
 
     it("takes pages from the screencast, telling frames apart by the strip below the page", function()
@@ -395,6 +438,82 @@ describe("DevTools bridge", function()
         assert.truthy(dark < 600 * 400 / 2)
         local links = assert(wr:links(slot))
         assert.equal("table", type(links))
+        local article = [[<div data-hkoup-entry="1" data-hkoup-example-query="median" data-hkoup-script-book="test">
+            <div data-hkoup-script-source="sc"><p id="test-sc-example">median</p></div>
+            <div data-hkoup-script-source="tc" hidden><p id="test-tc-example">median</p></div>
+            </div>
+            <script>document.querySelector("[data-hkoup-entry]").setAttribute("data-ready", "true");</script>]]
+        local function article_state(linked)
+            local article_info = assert(wr:setEntry(slot, {
+                html = article, article_link = linked, anchor = "test-tc-example",
+            }))
+            assert.equal(0, article_info.anchorPage)
+            local reply = assert(cdp:call("Runtime.evaluate", { returnByValue = true, expression = [[
+                (function () {
+                    var entry = document.querySelector("[data-hkoup-entry]");
+                    return { scriptRan: entry.hasAttribute("data-ready"),
+                        exampleQuery: entry.hasAttribute("data-hkoup-example-query") };
+                })()
+            ]] }, bridge.slots[slot.id].session, 4))
+            return reply.result.value
+        end
+        assert.same({ scriptRan = true, exampleQuery = false }, article_state(true))
+        assert.same({ scriptRan = true, exampleQuery = true }, article_state(false))
+
+        local function evaluate(expression)
+            local reply = assert(cdp:call("Runtime.evaluate", { returnByValue = true, expression = expression },
+                bridge.slots[slot.id].session, 4))
+            assert.is_nil(reply.exceptionDetails)
+            return reply.result.value
+        end
+        local topic = [[
+            <style>
+              .hkoup-word-index { display: grid; grid-template-columns: 1fr 2rem; }
+              .hkoup-word-letters a { display: block; }
+              .hkoup-word-sections { max-height: 140px; position: relative; overflow-y: auto; }
+              .hkoup-word-sections li { height: 20px; }
+            </style>
+            <div class="t-topic-page"><h1>Topic</h1><div class="hkoup-word-index">
+              <div class="hkoup-word-sections">%s</div><nav class="hkoup-word-letters">%s</nav>
+            </div></div>
+            <script>
+              document.querySelector('.hkoup-word-letters').addEventListener('click', function (e) {
+                e.preventDefault();
+                e.stopPropagation();
+                var heading = document.getElementById(e.target.dataset.hkoupLetter);
+                var pane = heading.closest('.hkoup-word-sections');
+                pane.scrollTop = heading.parentElement.offsetTop;
+                e.target.setAttribute('aria-current', 'location');
+              });
+            </script>
+        ]]
+        local sections, rail = {}, {}
+        for _, letter in ipairs({ "A", "G", "T" }) do
+            local row = ('<li><a href="bword://%s-word">%s word</a></li>'):format(letter, letter)
+            sections[#sections + 1] = ('<section><h2 id="topic-%s">%s</h2><ul>%s</ul></section>')
+                :format(letter, letter, row:rep(26))
+            rail[#rail + 1] = ('<a href="#topic-%s" data-hkoup-letter="topic-%s">%s</a>'):format(letter, letter, letter)
+        end
+        local topic_entry = { html = topic:format(table.concat(sections), table.concat(rail)), article_link = true }
+        assert(wr:setEntry(slot, topic_entry))
+        local function tap_letter(letter)
+            local point = evaluate(([[
+                (function () {
+                    var r = document.querySelector('[data-hkoup-letter="topic-%s"]').getBoundingClientRect();
+                    return [(r.left + r.width / 2) * devicePixelRatio, (r.top + r.height / 2) * devicePixelRatio];
+                })()
+            ]]):format(letter))
+            assert.is_true(assert(wr:tap(slot, point[1], point[2], true)).handled)
+            local distance = evaluate(([[
+                document.querySelector('#topic-%s').getBoundingClientRect().top -
+                document.querySelector('.hkoup-word-sections').getBoundingClientRect().top
+            ]]):format(letter))
+            assert.truthy(math.abs(distance) <= 2, "the tapped letter's section is at the top of the list")
+        end
+        tap_letter("T")
+        tap_letter("G")
+        tap_letter("A")
+
         -- a second slot gets a page of its own
         local other = assert(wr:document({ dict_id = "d2", cache_root = root, stylesheets = {} }, 600, 400, { [slot.id] = true }))
         assert.are_not.equal(slot.id, other.id)

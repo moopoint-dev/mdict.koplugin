@@ -7,7 +7,7 @@ describe("dictionary sounds", function()
         local lib = Library.new({ dirs = { helper.fixtures() }, cache_dir = helper.tmpdir("audio") })
         lib:scan()
         local played = {}
-        Manager.renderer = { bridge = { playAudio = function(_, file) played[#played + 1] = file end } }
+        Manager.renderer = { bridge = { playAudio = function(_, file) played[#played + 1] = file; return true end } }
         local state = { library = lib, settings = {} }
         -- as the link arrives from the entry: percent-encoded
         assert.is_true(Manager.playSound(state, "Basic Test", "audio/run%23_gb_1.aac"))
@@ -29,7 +29,7 @@ describe("dictionary sounds", function()
         local lib = Library.new({ dirs = { helper.fixtures() }, cache_dir = helper.tmpdir("audio-src") })
         lib:scan()
         local played = {}
-        Manager.renderer = { bridge = { playAudio = function(_, file) played[#played + 1] = file end } }
+        Manager.renderer = { bridge = { playAudio = function(_, file) played[#played + 1] = file; return true end } }
         local state = { library = lib, settings = {} }
         local web = "https://example.org/sound/mean/6079.mp3?x=1"
         -- the dictionary's own copy wins
@@ -65,6 +65,25 @@ describe("dictionary sounds", function()
         local f = assert(io.open(played[2], "rb"))
         assert.equal("ID3fake-mp3", f:read("*a"))
         f:close()
+        Manager.stopSound()
         Manager.renderer = nil
+    end)
+
+    it("cancels playback when the popup closes before a web sound is ready", function()
+        local lib = Library.new({ dirs = { helper.fixtures() }, cache_dir = helper.tmpdir("audio-close") })
+        lib:scan()
+        local prev = package.loaded["ui/network/manager"]
+        local pending
+        package.loaded["ui/network/manager"] = { runWhenOnline = function(_, fn) pending = fn end }
+        local played = false
+        Manager.renderer = { bridge = { playAudio = function() played = true; return true end } }
+        local started = Manager.playSound({ library = lib }, "Basic Test", "https://example.org/clip.mp3")
+        Manager.stopSound()
+        package.loaded["ui/network/manager"] = prev
+        Manager.renderer = nil
+        assert.is_true(started)
+        assert.truthy(pending)
+        pending()
+        assert.is_false(played)
     end)
 end)

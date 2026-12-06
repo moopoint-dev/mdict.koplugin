@@ -264,7 +264,7 @@ function Lookup.trimRepeats(entries)
     return out
 end
 
-local function make_result(d, entry, word, panel)
+local function make_result(d, entry, word, panel, article_link)
     local search = not (panel or entry.anchor) and Search.of(entry) or nil
     local html
     local function entry_html()
@@ -284,8 +284,10 @@ local function make_result(d, entry, word, panel)
         word = search and search.query or word,
         is_html = true,
         dictionary_resource_directory = d.res_dir,
-        mdict = lazy({ id = d.id, anchor = entry.anchor, key = entry.key, fuzzy = entry.fuzzy, search = search },
-            { html = entry_html }),
+        mdict = lazy({
+            id = d.id, anchor = entry.anchor, key = entry.key, fuzzy = entry.fuzzy, search = search,
+            article_link = article_link or nil,
+        }, { html = entry_html }),
     }, {
         definition = function()
             if search then return require("gettext")("These search results require MDict's browser renderer.") end
@@ -350,7 +352,7 @@ function Lookup.run(dicts, words, opts)
                 else
                     local word = e.key
                     if Lookup.isInternalKey(word) or (e.linked and Lookup.isRecordKey(word)) then word = opts.display_word end
-                    results[#results + 1] = make_result(d, e, word)
+                    results[#results + 1] = make_result(d, e, word, nil, opts.article_link)
                 end
             end
         end

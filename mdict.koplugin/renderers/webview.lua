@@ -76,7 +76,7 @@ function WebRenderer.new(opts)
         capture_timeout = opts.bridge.capture_timeout or WebRenderer.CAPTURE_TIMEOUT,
     }, WebRenderer)
     -- What the browser can read (see Manager.documentSheets): from its version when the bridge
-    -- knows it (the Kindle's), so that even the first document gets saved, rewritten stylesheets;
+    -- knows it, so that even the first document gets the rewritten stylesheets;
     -- else from the pager, once a document is loaded.
     local major = opts.bridge.browser_major
     if major then self.has_round, self.has_selectors = major >= 125, major >= 88 end
@@ -420,7 +420,7 @@ function WebRenderer:probeSearch(html, files, books, resolve, cached_roots)
         books = books, resourcePath = "/" .. path, timeoutMs = timeout * 1000,
         cacheBytes = (self.bridge.kindle and 2 or 24) * 1024 * 1024,
         cachedRoots = self.bridge.cached_probe_files and cached_roots or nil,
-        workers = self.bridge.cached_probe_files and 6 or nil,
+        workers = self.bridge.cached_probe_files and not self.bridge.kindle and 6 or nil,
         exactPostings = self.bridge.exact_probe_postings,
     }, timeout + 1)
     slot.probe_resource = nil
@@ -477,9 +477,9 @@ function WebRenderer:document(doc, w, h, avoid)
     return nil, "viewport size mismatch"
 end
 
-local function skipped_scripts(renderer, entry)
+local function skipped_scripts(entry)
     local skip = entry.skip_scripts
-    if renderer.bridge.browser_major == 75 and entry.html and entry.html:find("data-mk-writing-source", 1, true) then
+    if entry.html and entry.html:find("data-mk-writing-source", 1, true) then
         -- This viewport controller needs GoldenDict's article containers.
         skip = { "native_vertical_viewport.js", unpack(skip or {}) }
     end
@@ -502,7 +502,7 @@ function WebRenderer:_showInlineArticle(slot, result, scroll)
         scroll = scroll,
         writing = article.writing,
         runScripts = article.run_scripts ~= false,
-        skipScripts = skipped_scripts(self, article),
+        skipScripts = skipped_scripts(article),
     })
     if shown and shown.searchView then result.searchView = shown.searchView end
     if err then
@@ -511,9 +511,10 @@ function WebRenderer:_showInlineArticle(slot, result, scroll)
     end
 end
 
---- Lays out an entry. entry: { html, writing, pagination, anchor, zoom, eink, run_scripts, skip_scripts, clicks }
+--- Lays out an entry. entry: { html, writing, pagination, anchor, article_link, zoom, eink, run_scripts, skip_scripts, clicks }
 -- writing: "auto", "horizontal" or "vertical"; pagination: "auto", "columns" or "slices";
 -- clicks: element paths from tap() to activate again (sections the reader opened).
+-- topic_scroll: scroll offset to restore when reopening an Oxford topic list.
 -- Returns { pages, vertical, mode, anchorPage, width, height } or nil, err.
 function WebRenderer:setEntry(slot, entry)
     if slot.lost then return nil, slot.lost end
@@ -523,14 +524,16 @@ function WebRenderer:setEntry(slot, entry)
     local r, err = self:op(slot.id, "setEntry", {
         html = entry.html,
         search = entry.search,
+        articleLink = entry.article_link,
         writing = entry.writing or "auto",
         pagination = entry.pagination or "auto",
         clicks = json.array(entry.clicks),
         anchor = entry.anchor,
+        topicScroll = entry.topic_scroll,
         zoom = entry.zoom or 1,
         eink = entry.eink and true or false,
         runScripts = entry.run_scripts ~= false,
-        skipScripts = skipped_scripts(self, entry),
+        skipScripts = skipped_scripts(entry),
     }, self.op_timeout)
     if not r then self:_resetAndroidSlot(slot, err) end
     local view = entry.search and entry.search.view

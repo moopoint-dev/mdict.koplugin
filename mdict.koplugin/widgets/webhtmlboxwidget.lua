@@ -75,7 +75,8 @@ function WebHtmlBoxWidget:_layout()
     self.slot, self.slot_key = slot, slot.key
     self.page_count = math.max(1, info.pages or 1)
     self.vertical = info.vertical and true or false
-    self.mode = info.mode -- "columns", "slices", or "search"
+    self.mode = info.mode
+    self.scrollable = self.mode == "search" or self.mode == "topic"
     if info.searchView and self.entry.search then self.entry.search.view = info.searchView end
     self.anchor_page = info.anchorPage and info.anchorPage >= 0 and info.anchorPage + 1 or nil
     self.scripts = info.scripts -- the entry's scripts may want taps on links
@@ -367,9 +368,9 @@ function WebHtmlBoxWidget:onTapText(arg, ges)
         logger.info("MDict: tap outside the entry at", ges.pos.x, ges.pos.y)
         return
     end
-    -- Search controls can open a menu over result links. Give the visible control
+    -- A control can open a menu over result links. Give the visible control
     -- the tap before considering the link ranges beneath it.
-    if self.mode == "search" and self:_tapEntry(pos) then return true end
+    if self.scrollable and self:_tapEntry(pos) then return true end
     if not G_reader_settings:isFalse("tap_to_follow_links") then
         local link, away = self:getLinkByPosition(pos)
         -- (for reports of taps that missed: where it was, and what the page's links are; taps
@@ -406,7 +407,7 @@ function WebHtmlBoxWidget:onTapText(arg, ges)
             end
         end
     end
-    if self.mode ~= "search" then return self:_tapEntry(pos) end
+    if not self.scrollable then return self:_tapEntry(pos) end
 end
 
 -- A tap on something interactive in the entry (an expandable section): the
@@ -422,8 +423,7 @@ function WebHtmlBoxWidget:_tapEntry(pos, link)
     if not (res and res.handled) then return end
     if res.stop then
         -- the player drawn playing: its sound stops
-        local bridge = self.renderer.bridge
-        if bridge.stopAudio then bridge:stopAudio() end
+        require("renderers/manager").stopSound()
         self:_endSound(true, res.box)
         return true
     end
@@ -432,8 +432,11 @@ function WebHtmlBoxWidget:_tapEntry(pos, link)
         -- a sound the entry plays (an audio player, or a button whose script plays one): played
         -- as a sound:// link is, from the first of its sources there is
         local before = self:_audioState()
-        self.html_link_tapped_callback({ uri = "mdict-sound://" .. sounds[1], sources = sounds })
-        if res.player then self:_soundStarted(before and before.serial or 0, res.box) end
+        local started = self.html_link_tapped_callback({ uri = "mdict-sound://" .. sounds[1], sources = sounds })
+        if res.player then
+            if started then self:_soundStarted(before and before.serial or 0, res.box)
+            else self:_endSound(true, res.box) end
+        end
     end
     if res.same then return true end
     if res.jump then
@@ -448,14 +451,15 @@ function WebHtmlBoxWidget:_tapEntry(pos, link)
     return self:_showEntryChange(res)
 end
 
-function WebHtmlBoxWidget:scrollSearch(direction)
+function WebHtmlBoxWidget:scrollPane(direction)
     if not self:_ensure() then return end
-    local res = self.renderer:op(self.slot.id, "scrollSearch", { direction = direction })
+    local res = self.renderer:op(self.slot.id, "scrollPane", { direction = direction })
     if res and res.handled then return self:_showEntryChange(res) end
 end
 
 function WebHtmlBoxWidget:_showEntryChange(res)
     if res.searchView and self.entry.search then self.entry.search.view = res.searchView end
+    if res.topicScroll then self.entry.topic_scroll = res.topicScroll end
     self:_dropPages()
     self.page_count = math.max(1, res.pages or 1)
     self.anchor_page = nil
@@ -481,10 +485,8 @@ WebHtmlBoxWidget.SOUND_TICK = 1
 WebHtmlBoxWidget.SOUND_START_TICKS = 15
 
 function WebHtmlBoxWidget:_audioState()
-    local bridge = self.renderer and self.renderer.bridge
-    if not (bridge and bridge.audioState) then return nil end
-    local ok, st = pcall(bridge.audioState, bridge)
-    return ok and st or nil
+    local ok, state = pcall(require("renderers/manager").audioState)
+    return ok and state or nil
 end
 
 -- Whether the popup shows this widget.
@@ -555,7 +557,7 @@ function WebHtmlBoxWidget:_soundTick()
     s.ticks = s.ticks + 1
     local on
     if s.serial then
-        on = st.serial == s.serial and st.status ~= 0
+        on = st and st.serial == s.serial and st.status ~= 0
     else
         on = s.ticks <= WebHtmlBoxWidget.SOUND_START_TICKS
     end

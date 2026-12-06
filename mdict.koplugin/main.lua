@@ -99,7 +99,8 @@ function MDict:init()
     state.settings = settings()
     state.renderer = function() return Manager.get(state) end
     state.searchAvailable = function() return Manager.searchAvailable(state) end
-    state.parallelSearch = require("renderers/android_bridge").isAvailable()
+    local Device = require("device")
+    state.parallelSearch = require("renderers/android_bridge").isAvailable() or (Device.isKindle and Device:isKindle())
     state.searchProbe = function(candidates, tick, lookup_other)
         return Manager.searchProbe(state, candidates, tick, lookup_other)
     end
@@ -116,6 +117,7 @@ function MDict:init()
             local Notification = require("ui/widget/notification")
             UIManager:show(Notification:new{ text = msg })
         end
+        return ok
     end
     Integration.install(state)
     if self.ui and self.ui.dictionary then

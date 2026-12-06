@@ -18,6 +18,11 @@ function DictQuickLookup:onCloseWidget() self.closed = true end
 
 function DictQuickLookup:paintTo() self.painted = (self.painted or 0) + 1 end
 
+function DictQuickLookup:addQueryWordToResult()
+    local br = self.is_html and "<br/>" or "\n"
+    self.definition = self.definition .. br .. "_______" .. br .. "(query : " .. self.word .. ")"
+end
+
 function DictQuickLookup:_instantiateScrollWidget()
     local r = self.results[self.dict_index]
     if r.is_html then

@@ -1,8 +1,9 @@
--- Serve Chromium 75 builds of the shared export scripts at their original MDD URLs.
+-- Serve compatible builds of the shared export scripts at their original MDD URLs.
 -- Check the original bytes so another export's script with the same name keeps its
 -- own implementation and data format.
 local manifest = require("renderers/kindle-search/manifest")
-local read = require("mdict/fs").readAll
+local fs = require("mdict/fs")
+local read = fs.readAll
 local crc32 = require("mdict/zlib").crc32
 local json = require("mdict/json")
 
@@ -59,6 +60,19 @@ function Search.script(path, data)
         return (code:gsub(SETTINGS_MARKER, function() return settings end, 1))
     end
     return code
+end
+
+--- File-backed equivalent of script(), for Android's resource bridge.
+function Search.file(path, file, root)
+    if not (file and manifest[path]) then return file end
+    local original = read(file)
+    if not original then return file end
+    local compiled = Search.script(path, original)
+    if compiled == original then return file end
+    local name = string.format("%s-%08x.js", fs.basename(path), crc32(0, compiled))
+    local target = root .. "/.script-compat/" .. name
+    if fs.isFile(target) or fs.writeAtomic(target, compiled) then return target end
+    return file
 end
 
 return Search
