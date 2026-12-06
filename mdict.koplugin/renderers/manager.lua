@@ -576,6 +576,8 @@ function Manager.widget(state, dql, r, opts)
             search = search and search.kind,
             search_template = search and search.kind == "hkoup" and d.search_command
                 and (tostring(d.search_command) .. "\0" .. body) or nil,
+            -- The HKOUP controller initializes against this article's own DOM.
+            reload = not search and body:find("data-hkoup-script-book", 1, true) ~= nil,
             cache_root = d.res_dir,
             stylesheets = linked,
             round_sheets = round_sheets,

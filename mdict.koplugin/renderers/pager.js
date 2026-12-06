@@ -1779,8 +1779,44 @@
     return null;
   }
 
-  // The export can switch Chinese-script variants after reading its settings.
+  // The HKOUP controller captures the records present at startup. An inline
+  // article arrives later, so it follows the script selected by its launcher.
+  function syncInlineChineseScript(article) {
+    var launcher = article.resultPane.closest(".hkoup-search[data-hkoup-script-book]");
+    if (!launcher) return;
+    var button = launcher.querySelector(':scope > .hkoup-script-controls button[aria-pressed="true"]');
+    var script = button && button.value;
+    if (script !== "sc" && script !== "tc") return;
+    var scroll = article.scrollTop;
+    var book = launcher.dataset.hkoupScriptBook;
+    article.querySelectorAll("[data-hkoup-script-book]").forEach(function (record) {
+      if (record.dataset.hkoupScriptBook !== book) return;
+      var panels = record.querySelectorAll(":scope > [data-hkoup-script-source]");
+      var selected = record.querySelector(':scope > [data-hkoup-script-source="' + script + '"]');
+      // A record with only one script still needs to display that script.
+      if (!selected) return;
+      panels.forEach(function (panel) {
+        var hidden = panel !== selected;
+        if (panel.hidden !== hidden) panel.hidden = hidden;
+      });
+    });
+    article.querySelectorAll("a[href][data-hkoup-fragment-sc]").forEach(function (link) {
+      var url = new URL(link.href, document.baseURI);
+      var fragment = link.getAttribute("data-hkoup-fragment-" + script);
+      if (url.protocol === "gdlookup:") {
+        if (fragment) url.searchParams.set("gdanchor", fragment);
+        else url.searchParams.delete("gdanchor");
+      } else {
+        url.hash = fragment ? encodeURIComponent(fragment) : "";
+      }
+      if (link.href !== url.href) link.href = url.href;
+    });
+    article.scrollTop = scroll;
+  }
+
   document.addEventListener("hkoup-script-changed", function () {
+    var article = el("mdict-inline-article");
+    if (article) syncInlineChineseScript(article);
     if (state.mode === "topic") sizeTopicLists(el("mdict-zoom"), resultsPane());
   });
 
@@ -1840,10 +1876,15 @@
     return Math.max(1, (state.H - boxOf(pane).top - 4) / (parseFloat(zoom.style.zoom) || 1));
   }
 
-  function setListHeight(pane, height) {
+  function setListHeight(pane, height, updateWriting) {
     pane.style.setProperty("max-height", height + "px", "important");
     if (pane.id === "mdict-inline-article") {
-      if (pane.classList.contains("mdict-inline-vertical")) pane.firstElementChild.style.height = height + "px";
+      var body = pane.firstElementChild;
+      if (updateWriting) {
+        var vertical = pane.writing === "vertical" || (pane.writing !== "horizontal" && detectVertical(body));
+        pane.classList.toggle("mdict-inline-vertical", vertical);
+      }
+      body.style.height = pane.classList.contains("mdict-inline-vertical") ? height + "px" : "";
       return;
     }
     var rail = pane.parentElement.querySelector(".hkoup-word-letters");
@@ -1867,7 +1908,7 @@
     });
   }
 
-  async function settleScrollPane(zoom) {
+  async function settleScrollPane(zoom, updateWriting) {
     var until = Date.now() + 4500;
     while (state.search && searchBusy(zoom) && Date.now() < until) await sleep(25);
     var pane = resultsPane();
@@ -1878,7 +1919,7 @@
     }
     var shownPane = article || pane;
     if (state.mode === "topic") sizeTopicLists(zoom, pane);
-    else if (shownPane) setListHeight(shownPane, availableHeight(zoom, shownPane));
+    else if (shownPane) setListHeight(shownPane, availableHeight(zoom, shownPane), updateWriting);
     if (!article && pane && pane.hasAttribute("data-hkoup-batch-size")) {
       // Resizing the pane can mount rows in the export's ResizeObserver.
       // Keep serving its requests before returning a page to KOReader.
@@ -1986,6 +2027,18 @@
 
   var MDict = {};
 
+  function prepareArticle(container, articleLink) {
+    // KOReader supplies the query field. The settings script can mount a
+    // separate search runtime inside these shortcuts.
+    container.querySelectorAll(".mk-article-search").forEach(function (shortcut) { shortcut.remove(); });
+    if (articleLink) {
+      // A selected article lives under the existing search tabs or in its own popup.
+      container.querySelectorAll("[data-hkoup-entry][data-hkoup-example-query]").forEach(function (entry) {
+        entry.removeAttribute("data-hkoup-example-query");
+      });
+    }
+  }
+
   MDict.inlineArticle = function (opId) {
     var opts = arg(opId), pane = resultsPane();
     if (!pane || searchArticleHref(pane) !== opts.href || el("mdict-inline-article")) return done(opId, {});
@@ -1993,9 +2046,10 @@
     article.id = "mdict-inline-article";
     article.dataset.href = opts.href;
     article.resultPane = pane;
+    article.writing = opts.writing;
     var body = document.createElement("mdict-article-body");
     body.innerHTML = opts.html;
-    body.querySelectorAll(".mk-article-search").forEach(function (shortcut) { shortcut.remove(); });
+    prepareArticle(body, true);
     article.appendChild(body);
     var styles = document.createElement("mdict-article-styles");
     styles.id = "mdict-inline-styles";
@@ -2020,11 +2074,9 @@
       await withTimeout(Promise.all(sheets), 1500);
       if (!HAS_ROUND || !HAS_SELECTORS) unroundStyles(body);
       await withTimeout(runScripts(body, opts), 2500);
+      syncInlineChineseScript(article);
       fixFonts(body);
-      if (opts.writing === "vertical" || (opts.writing !== "horizontal" && detectVertical(body))) {
-        article.classList.add("mdict-inline-vertical");
-      }
-      setListHeight(article, availableHeight(zoom, article));
+      setListHeight(article, availableHeight(zoom, article), true);
       inkBackgrounds(zoom);
       if (opts.scroll) paneScroll(article, opts.scroll);
       await Promise.all([fontsLoaded(body, 1000), shownWithPictures(1000)]);
@@ -2067,16 +2119,7 @@
       // Oxford topic pages keep a scrollable word list under the article heading.
       state.mode = state.search ? "search" : zoom.querySelector(TOPIC_LIST) ? "topic" : "columns";
       body.classList.toggle("mdict-topic", state.mode === "topic");
-      // KOReader provides the query field. The settings script can mount a second search
-      // runtime inside an article shortcut, so discard those shortcuts before running it.
-      zoom.querySelectorAll(".mk-article-search").forEach(function (shortcut) { shortcut.remove(); });
-      // HKOUP uses this hint to add Word and Example tabs to a standalone lookup.
-      // When following a link, the user has already selected the article.
-      if (opts.articleLink && !state.search) {
-        zoom.querySelectorAll("[data-hkoup-entry][data-hkoup-example-query]").forEach(function (entry) {
-          entry.removeAttribute("data-hkoup-example-query");
-        });
-      }
+      prepareArticle(zoom, opts.articleLink && !state.search);
       if (!HAS_ROUND || !HAS_SELECTORS) unroundStyles(zoom);
       state.overlays = [];
       playing = null;
@@ -2250,7 +2293,7 @@
       var scrolled = pane && to && scrollPaneTo(pane, to);
       if (scrollable() && (changed || scrolled || pane && paneScroll(pane) !== previousScroll)) {
         if (target.closest("#mdict-inline-article")) markOverlays(added);
-        await settleScrollPane(zoom);
+        await settleScrollPane(zoom, changed && !!target.closest("#mdict-inline-article"));
         return reply(entryReply({ handled: true, pages: 1, page: 0, mode: state.mode, ms: t.done() }));
       }
       if (!changed && to && !inOverlay) {

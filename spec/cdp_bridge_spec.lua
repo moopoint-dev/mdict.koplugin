@@ -402,6 +402,110 @@ describe("DevTools bridge", function()
 
     local chromium = os.getenv("MDICT_CHROMIUM")
     local real = chromium and it or pending
+    real("switches the visible Chinese script of late HKOUP inline articles", function()
+        local work = helper.tmpdir("cdp-hkoup-inline")
+        local fs = require("mdict/fs")
+        local controller = helper.root .. "/mdict.koplugin/renderers/kindle-search/hkoup-script-c5ff1696.js"
+        write(work .. "/hkoup-script-control.js", assert(fs.readAll(controller)))
+        local cdp = assert(Cdp.spawn({ exe = chromium,
+            args = { "--headless=new", "--no-sandbox", "--remote-debugging-pipe",
+                "--user-data-dir=" .. work .. "/profile", "about:blank" },
+            env = { "HOME=" .. work, "PATH=/usr/bin:/bin" } }))
+        local ok, err = xpcall(function()
+            local bridge = assert(Bridge.new({ cdp = cdp, dpr = 1, decode = Png.decodeInto }))
+            local wr = WebRenderer.new({ bridge = bridge })
+            local doc = { dict_id = "hkoup-test", cache_root = work, search = "hkoup", search_template = "launcher" }
+            local slot = assert(wr:document(doc, 650, 400))
+            local function evaluate(expression)
+                local reply = assert(cdp:call("Runtime.evaluate", { returnByValue = true, expression = expression },
+                    bridge.slots[slot.id].session, 4))
+                assert.is_nil(reply.exceptionDetails)
+                return reply.result.value
+            end
+            evaluate([[localStorage.setItem("hkoup:chinese-script:test", "tc")]])
+            local launcher = [[
+                <section class="hkoup-search" data-hkoup-search-command data-hkoup-script-book="test" data-hkoup-ready>
+                  <form><input type="search"></form>
+                  <nav><button value="word" aria-selected="true"><span class="hkoup-search-tab-count">1</span></button></nav>
+                  <div class="hkoup-word-sections"><ul class="hkoup-word-list"><li><a href="entry://old">old</a></li></ul></div>
+                </section>
+                <script>
+                    document.querySelector("form").addEventListener("submit", function (event) {
+                        event.preventDefault();
+                        document.querySelector(".hkoup-word-list a").href = "entry://" + this.firstChild.value;
+                    });
+                </script>
+                <script src="hkoup-script-control.js"></script>]]
+            local function render(query)
+                assert(wr:setEntry(slot, { html = launcher, search = { kind = "hkoup", query = query },
+                    inline_article = function(href)
+                        assert.equal("entry://" .. query, href)
+                        local article = [[<div data-hkoup-script-book="test" data-hkoup-entry="1" data-hkoup-example-query="old">
+                          <div data-hkoup-script-source="sc"><p>具体年龄</p>%s</div>
+                          <div data-hkoup-script-source="tc" hidden><p>具體年齡</p>%s</div>
+                          <div data-hkoup-script-book="test"><span data-hkoup-script-source="sc">One script</span></div>
+                          <a href="entry://age#sc" data-hkoup-fragment-sc="sc" data-hkoup-fragment-tc="tc">Example</a>
+                        </div>
+                        <script src="hkoup-script-control.js"></script>]]
+                        local examples = ("<p>An example</p>"):rep(40)
+                        return { html = article:format(examples, examples) }
+                    end }))
+            end
+            local function inlineState()
+                return evaluate([[(function () {
+                    var pane = document.getElementById("mdict-inline-article");
+                    var root = pane.querySelector("[data-hkoup-script-book]");
+                    var shown = root.querySelector(":scope > [data-hkoup-script-source]:not([hidden])");
+                    var link = root.querySelector("a[data-hkoup-fragment-sc]");
+                    return [shown.firstElementChild.textContent, pane.dataset.href, pane.scrollTop,
+                        link.getAttribute("href"), !!root.querySelector('span[data-hkoup-script-source]:not([hidden])'),
+                        root.hasAttribute("data-hkoup-example-query")];
+                })()]])
+            end
+            local function tapScript(variant)
+                local point = evaluate(([[ (function () {
+                    var rect = document.querySelector('.hkoup-search > .hkoup-script-controls [value="%s"]')
+                        .getBoundingClientRect();
+                    return [rect.left + rect.width / 2, rect.top + rect.height / 2];
+                })() ]]):format(variant))
+                assert.is_true(assert(wr:tap(slot, point[1], point[2])).handled)
+            end
+            render("old")
+            assert.same({ "具體年齡", "entry://old", 0, "entry://age#tc", true, false }, inlineState())
+            local scroll = evaluate([[document.getElementById("mdict-inline-article").scrollTop = 90]])
+            tapScript("sc")
+            assert.same({ "具体年龄", "entry://old", scroll, "entry://age#sc", true, false }, inlineState())
+            tapScript("tc")
+            assert.same({ "具體年齡", "entry://old", scroll, "entry://age#tc", true, false }, inlineState())
+            render("new")
+            assert.same({ "具體年齡", "entry://new", 0, "entry://age#tc", true, false }, inlineState())
+            tapScript("sc")
+            assert.same({ "具体年龄", "entry://new", 0, "entry://age#sc", true, false }, inlineState())
+
+            -- A dictionary's writing-direction control can also change the inline scroll axis.
+            assert(wr:setEntry(slot, { html = launcher, search = { kind = "hkoup", query = "vertical" },
+                inline_article = function()
+                    return { html = [[<div id="direction" style="writing-mode:vertical-rl">
+                        <button type="button" onclick="this.parentNode.style.writingMode='horizontal-tb'">Horizontal</button>
+                        <p>Example text in vertical writing</p></div>]] }
+                end }))
+            assert.is_true(evaluate([[document.getElementById("mdict-inline-article")
+                .classList.contains("mdict-inline-vertical")]]))
+            local point = evaluate([[(function () {
+                var bounds = document.querySelector("#direction button").getBoundingClientRect();
+                return [bounds.left + bounds.width / 2, bounds.top + bounds.height / 2];
+            })()]])
+            assert.is_true(assert(wr:tap(slot, point[1], point[2])).handled)
+            assert.same({ false, "" }, evaluate([[(function () {
+                var pane = document.getElementById("mdict-inline-article");
+                return [pane.classList.contains("mdict-inline-vertical"), pane.firstElementChild.style.height];
+            })()]]))
+            wr:close()
+        end, debug.traceback)
+        cdp:close()
+        assert(ok, err)
+    end)
+
     real("lays out and draws entries in a real browser", function()
         local work = helper.tmpdir("cdp-real")
         local root = work .. "/res"

@@ -433,7 +433,7 @@ function WebRenderer:probeSearch(html, files, books, resolve, cached_roots)
 end
 
 --- Makes sure a slot of size w x h (device pixels) holds the document for this dictionary.
--- doc: { dict_id, cache_root, stylesheets, fonts, user_css, lang, font_aliases }
+-- doc: { dict_id, cache_root, stylesheets, fonts, user_css, lang, font_aliases, reload }
 -- avoid: slot ids not to use (the one a shown entry is in).
 -- Returns the slot, or nil and an error. slot.trace collects timings until the entry is shown.
 function WebRenderer:document(doc, w, h, avoid)
@@ -452,7 +452,8 @@ function WebRenderer:document(doc, w, h, avoid)
     if slot.renew_at and monotonic() >= slot.renew_at then slot.renew = true end
     -- HKOUP installs its submit handler on the launcher element. Only reuse
     -- the document when setEntry can also reuse that same launcher.
-    if (doc.search == "hkoup" and not doc.search_template) or not (cached and slot.ready and not slot.renew) then
+    if doc.reload or (doc.search == "hkoup" and not doc.search_template)
+            or not (cached and slot.ready and not slot.renew) then
         slot.dict_id = doc.dict_id
         ok, err = self:_loadSlot(slot, "https://" .. doc.dict_id .. ".mdict.local/", html, doc.cache_root, files)
         if not ok then return nil, err end

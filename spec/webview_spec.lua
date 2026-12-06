@@ -106,6 +106,15 @@ describe("HKOUP launchers", function()
         assert.truthy(renderer:document(doc, 1150, 1100))
         assert.equal(2, bridge.loads)
     end)
+
+    it("can reload the document when a replacement article needs to initialize its controls", function()
+        local bridge = fake_bridge()
+        local renderer = WebRenderer.new{ bridge = bridge, max_slots = 1 }
+        local doc = { dict_id = "test", cache_root = "/c", reload = true }
+        local slot = assert(renderer:document(doc, 1150, 1100))
+        assert.equal(slot, assert(renderer:document(doc, 1150, 1100)))
+        assert.equal(2, bridge.loads)
+    end)
 end)
 
 describe("search-result prefetch", function()
