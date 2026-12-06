@@ -770,17 +770,46 @@
     ready.handlers = kept;
   }
 
+  var monokakidoDirections = new WeakMap();
+
+  function savedMonokakidoDirection(stem) {
+    try { return localStorage.getItem("monokakido:settings:" + stem + ":direction"); }
+    catch (e) { return null; }
+  }
+
+  function refreshMonokakidoSettings() {
+    var books = window.monokakidoSettings;
+    if (!(books instanceof Map)) return;
+    // About can change the saved direction in a different WebView. The export
+    // reads it when it creates the book controller and keeps it in that controller.
+    books.forEach(function (book, stem) {
+      if (monokakidoDirections.has(book) && monokakidoDirections.get(book) !== savedMonokakidoDirection(stem)) {
+        books.delete(stem);
+      }
+    });
+  }
+
   function monokakidoSettingsReady() {
     var books = window.monokakidoSettings;
     if (!(books instanceof Map)) return;
-    var pending = Array.from(books.values(), function (book) { return book.ready; });
-    var sheet = document.head.querySelector('link[href$="/monokakido-settings.css"]');
-    if (sheet && !sheet.sheet) {
-      pending.push(new Promise(function (resolve) {
+    var pending = [];
+    books.forEach(function (book, stem) {
+      if (!monokakidoDirections.has(book)) monokakidoDirections.set(book, savedMonokakidoDirection(stem));
+      pending.push(book.ready);
+    });
+    // A replacement controller appends the same stylesheet as the previous one.
+    var styles = new Set();
+    document.head.querySelectorAll('link[href$="/monokakido-settings.css"]').forEach(function (sheet) {
+      if (styles.has(sheet.href)) {
+        sheet.remove();
+        return;
+      }
+      styles.add(sheet.href);
+      if (!sheet.sheet) pending.push(new Promise(function (resolve) {
         sheet.addEventListener("load", resolve, { once: true });
         sheet.addEventListener("error", resolve, { once: true });
       }));
-    }
+    });
     // The reader settings use a two-second request for settings.ini.
     return withTimeout(Promise.all(pending), 2200);
   }
@@ -813,6 +842,7 @@
             var s = document.createElement("script");
             if (inPlace) {
               if (!old.parentNode) return resolve();
+              refreshMonokakidoSettings();
               for (var i = 0; i < old.attributes.length; i++) {
                 var attr = old.attributes[i];
                 s.setAttribute(attr.name, attr.value);

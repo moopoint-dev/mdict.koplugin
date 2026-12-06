@@ -506,6 +506,81 @@ describe("DevTools bridge", function()
         assert(ok, err)
     end)
 
+    real("updates Monokakido inline writing after settings change in another WebView", function()
+        local work = helper.tmpdir("cdp-monokakido-writing")
+        local controller = assert(require("mdict/fs").readAll(helper.root
+            .. "/mdict.koplugin/renderers/kindle-search/dictionary-settings.js"))
+        write(work .. "/monokakido-settings.js", (controller:gsub("__MONOKAKIDO_SETTINGS__",
+            '{"stem":"TEST.J","vertical":true}')))
+        write(work .. "/monokakido-settings.css", [[
+            .monokakido[data-mk-writing-source] { writing-mode: vertical-rl; }
+            .monokakido[data-mk-writing-horizontal] { writing-mode: horizontal-tb; }
+        ]])
+        write(work .. "/settings.ini", "[writing]\ndirection = vertical\n")
+        local cdp = assert(Cdp.spawn({ exe = chromium,
+            args = { "--headless", "--no-sandbox", "--remote-debugging-pipe",
+                "--user-data-dir=" .. work .. "/profile", "about:blank" },
+            env = { "HOME=" .. work, "PATH=/usr/bin:/bin" } }))
+        local ok, err = xpcall(function()
+            local bridge = assert(Bridge.new({ cdp = cdp, dpr = 1, decode = Png.decodeInto, max_slots = 2 }))
+            local wr = WebRenderer.new({ bridge = bridge })
+            local book = { dict_id = "monokakido-test", cache_root = work }
+            local search = assert(wr:document({ dict_id = book.dict_id, cache_root = work,
+                search = "monokakido" }, 650, 400))
+            local about = assert(wr:document(book, 650, 400, { [search.id] = true }))
+            local function evaluate(slot, expression)
+                local reply = assert(cdp:call("Runtime.evaluate", { returnByValue = true, expression = expression },
+                    bridge.slots[slot.id].session, 4))
+                assert.is_nil(reply.exceptionDetails)
+                return reply.result.value
+            end
+            assert(wr:setEntry(about, { html = [[
+                <section class="mdict-about"><h1>About</h1></section>
+                <script src="monokakido-settings.js" data-mk-settings-about></script>]] }))
+            evaluate(about, [[document.querySelector(".mk-settings-gear").click()]])
+            local function setDirection(direction)
+                local selector = ('.mk-settings-direction button[data-mode="%s"]'):format(direction)
+                evaluate(about, ("document.querySelector(%q).click()"):format(selector))
+                assert.equal(direction, evaluate(search, [[localStorage.getItem("monokakido:settings:TEST.J:direction")]]))
+            end
+            local launcher = [[
+                <section data-mk-dynamic-command="TEST.J">
+                  <div class="mk-dynamic-panel" data-mode="equals">
+                    <nav class="mk-search-tablist"><button aria-selected="true"><span class="mk-search-tab-count">1</span></button></nav>
+                    <ul class="mk-dynamic-list"><li><a href="entry://word" data-result-key="word">Word</a></li></ul>
+                  </div>
+                </section>
+                <script>window.monokakidoSearch = { mount: function () { return true; } };</script>]]
+            local function inlineDirection()
+                assert(wr:setEntry(search, { html = launcher, search = { kind = "monokakido", query = "word" },
+                    inline_article = function(href)
+                        assert.equal("entry://word", href)
+                        return { html = '<div class="monokakido" data-mk-writing-source>Definition</div>'
+                            .. '<script src="monokakido-settings.js"></script>' }
+                    end }))
+                return evaluate(search, [[(function () {
+                    var pane = document.getElementById("mdict-inline-article");
+                    var article = pane.querySelector("[data-mk-writing-source]");
+                    return [window.testSearchDocument, getComputedStyle(article).writingMode,
+                        pane.classList.contains("mdict-inline-vertical")];
+                })()]])
+            end
+            evaluate(search, "window.testSearchDocument = true")
+            setDirection("horizontal")
+            assert.same({ true, "horizontal-tb", false }, inlineDirection())
+            setDirection("vertical")
+            assert.same({ true, "vertical-rl", true }, inlineDirection())
+            setDirection("horizontal")
+            assert.same({ true, "horizontal-tb", false }, inlineDirection())
+            assert.equal(1, evaluate(search, [[document.querySelectorAll('link[href$="monokakido-settings.css"]').length]]))
+            evaluate(about, [[localStorage.removeItem("monokakido:settings:TEST.J:direction")]])
+            assert.same({ true, "vertical-rl", true }, inlineDirection())
+            wr:close()
+        end, debug.traceback)
+        cdp:close()
+        assert(ok, err)
+    end)
+
     real("lays out and draws entries in a real browser", function()
         local work = helper.tmpdir("cdp-real")
         local root = work .. "/res"
