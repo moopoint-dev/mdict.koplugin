@@ -1229,13 +1229,13 @@
   }
 
   function pageHasContent(n) {
-    var save = state.page;
-    state.page = n;
-    applyTransform(n);
-    var found = false;
+    // Measure the last column at its existing coordinates to avoid moving the
+    // page just to inspect it. countColumns always runs with page zero shown.
+    var dx = state.vertical ? 0 : n * state.W;
+    var dy = state.vertical ? n * state.H : 0;
     var walker = document.createTreeWalker(el("mdict-zoom"), NodeFilter.SHOW_ELEMENT | NodeFilter.SHOW_TEXT);
     var range = document.createRange();
-    for (var node = walker.nextNode(); node && !found; node = walker.nextNode()) {
+    for (var node = walker.nextNode(); node; node = walker.nextNode()) {
       var rects;
       if (node.nodeType === 3) {
         if (!node.data.trim() || !shown(node)) continue;
@@ -1247,12 +1247,12 @@
         continue;
       }
       for (var i = 0; i < rects.length; i++) {
-        if (visible(rects[i])) { found = true; break; }
+        var r = rects[i];
+        if (r.width > 0 && r.height > 0 && r.right > dx && r.bottom > dy
+            && r.left < dx + state.W && r.top < dy + state.H) return true;
       }
     }
-    state.page = save;
-    applyTransform(save);
-    return found;
+    return false;
   }
 
   // Ancestors that clip or take content out of flow on purpose.
