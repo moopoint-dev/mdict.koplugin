@@ -90,6 +90,356 @@ describe("WebView widgets", function()
         return r[1].mdict.html
     end
 
+    it("reuses the rendered inline article only while a match-mode switch leaves its page valid", function()
+        local schedule, unschedule = renderer.schedule, renderer.unschedule
+        local android, capture = bridge.android, bridge.capture
+        renderer.schedule = function(delay, fn) UIManager:scheduleIn(delay, fn) end
+        renderer.unschedule = function(fn) UIManager:unschedule(fn) end
+        -- The device bridge exposes the Android module with JNI functions.
+        bridge.android = { jni = { attach = function() end } }
+        local w
+        local ok, err = pcall(function()
+            local loaded, captures = {}, 0
+            w = widget_for([[
+                <div data-mk-dynamic-command="TEST">
+                  <div class="mk-dynamic-panel" data-mode="equals">
+                    <nav class="mk-search-tablist">
+                      <button aria-selected="true">Word<span class="mk-search-tab-count">1</span></button>
+                    </nav>
+                    <div class="mk-dynamic-mode">
+                      <button data-mk-mode-option="equals" aria-pressed="true">Equals</button>
+                      <button data-mk-mode-option="starts" aria-pressed="false">Starts with</button>
+                      <button data-mk-mode-option="ends" aria-pressed="false">Ends with</button>
+                      <button data-mk-mode-option="contains" aria-pressed="false">Contains</button>
+                      <button data-mk-mode-option="pattern" aria-pressed="false">Pattern</button>
+                    </div>
+                    <ul class="mk-dynamic-list"><li><a href="entry://word" data-result-key="word">Word</a></li></ul>
+                  </div>
+                </div>
+                <script>
+                  window.monokakidoSearch = { mount: function (_, opts) {
+                    document.body.classList.add("mk-dynamic-search-ready");
+                    var panel = opts.command.firstElementChild;
+                    var buttons = panel.querySelectorAll("[data-mk-mode-option]");
+                    var list = panel.querySelector(".mk-dynamic-list");
+                    var badge = panel.querySelector(".mk-search-tab-count");
+                    buttons.forEach(function (button) {
+                      button.onclick = function () {
+                        var mode = button.dataset.mkModeOption;
+                        panel.dataset.mode = mode;
+                        document.body.classList.add("mk-dynamic-search-ready");
+                        buttons.forEach(function (other) {
+                          other.setAttribute("aria-pressed", String(button === other));
+                        });
+                        list.firstElementChild.firstElementChild.href = mode === "ends" ? "entry://other" : "entry://word";
+                        if (mode === "equals") {
+                          document.querySelector("#mdict-inline-article p").textContent = "Changed while matching";
+                        }
+                        if (mode === "contains") {
+                          list.insertAdjacentHTML("beforeend", '<li><a href="entry://other" data-result-key="other">Other</a></li>');
+                          badge.textContent = "2";
+                        }
+                      };
+                    });
+                    return true;
+                  } };
+                </script>]], {
+                doc = { search = "monokakido" },
+                search = { kind = "monokakido", native = true, query = "word", view = { mode = "equals" } },
+                inline_article = function(href)
+                    loaded[#loaded + 1] = href
+                    return { html = "<p>Definition for " .. href .. "</p>" }
+                end,
+            })
+            local box = w.htmlbox_widget
+            box:_render()
+            local original_page, original_pixels = box.page_cache[1], box.bb:digest()
+            function bridge:capture(...)
+                captures = captures + 1
+                return capture(self, ...)
+            end
+            local function select(mode)
+                local done
+                box:selectSearch({ mode = mode }, function() done = true end)
+                local deadline = WebRenderer.clock() + 4
+                while not done and WebRenderer.clock() < deadline do UIManager:runTasks() end
+                assert.truthy(done, "did not select " .. mode)
+                assert.equal(mode, box.entry.search.view.mode)
+            end
+
+            select("starts")
+            assert.equal(0, captures)
+            assert.equal(original_page, box.page_cache[1])
+            assert.equal(original_pixels, box.bb:digest())
+            assert.same({ "entry://word" }, loaded)
+
+            select("equals")
+            assert.equal(1, captures)
+            assert.are_not.equal(original_pixels, box.bb:digest())
+            assert.same({ "entry://word" }, loaded)
+
+            select("pattern")
+            assert.equal(1, captures)
+
+            select("ends")
+            assert.equal(2, captures)
+            assert.same({ "entry://word", "entry://other" }, loaded)
+
+            select("contains")
+            assert.equal(3, captures)
+            assert.equal(2, box.search_controls.tabs[1].count)
+            assert.same({ "entry://word", "entry://other" }, loaded)
+        end)
+        bridge.android, bridge.capture = android, capture
+        if w then w:free() end
+        UIManager:runTasks()
+        renderer.schedule, renderer.unschedule = schedule, unschedule
+        assert(ok, err)
+    end)
+
+    it("keeps the shown page responsive while Android changes a Monokakido tab or match mode", function()
+        local schedule, unschedule = renderer.schedule, renderer.unschedule
+        local android, call, poll, capture = bridge.android, bridge.call, bridge.poll, bridge.capture
+        renderer.schedule = function(delay, fn) UIManager:scheduleIn(delay, fn) end
+        renderer.unschedule = function(fn) UIManager:unschedule(fn) end
+        bridge.android = true
+        local live = Blitbuffer.live
+        local w
+        local ok, err = pcall(function()
+            w = widget_for([[
+                <div data-mk-dynamic-command="TEST">
+                  <div class="mk-dynamic-panel" data-mode="equals">
+                    <nav class="mk-search-tablist">
+                      <button aria-selected="true">Word<span class="mk-search-tab-count">1</span></button>
+                      <button aria-selected="false">Idiom<span class="mk-search-tab-count">1</span></button>
+                    </nav>
+                    <button data-mk-mode-option="equals" aria-pressed="true">Equals</button>
+                    <button data-mk-mode-option="starts" aria-pressed="false">Starts with</button>
+                    <ul class="mk-dynamic-list"><li><a href="entry://word#word" data-result-key="word">Word</a></li></ul>
+                  </div>
+                </div>
+                <script>
+                  window.monokakidoSearch = { mount: function (_, opts) {
+                    var panel = opts.command.firstElementChild;
+                    var tabs = panel.querySelectorAll("nav > button");
+                    tabs[1].onclick = function () {
+                      tabs[0].setAttribute("aria-selected", "false");
+                      tabs[1].setAttribute("aria-selected", "true");
+                      panel.querySelector("a").textContent = "An example";
+                    };
+                    var buttons = panel.querySelectorAll("[data-mk-mode-option]");
+                    buttons.forEach(function (button) {
+                      button.onclick = function () {
+                        panel.dataset.mode = button.dataset.mkModeOption;
+                        buttons.forEach(function (other) {
+                          other.setAttribute("aria-pressed", String(button === other));
+                        });
+                        panel.querySelector("a").textContent = "Result for " + panel.dataset.mode;
+                      };
+                    });
+                    return true;
+                  } };
+                </script>]], {
+                doc = { search = "monokakido" },
+                search = { kind = "monokakido", native = true, query = "word", view = { mode = "equals" } },
+            })
+            local box = w.htmlbox_widget
+            box:_render()
+            local before = box.bb
+            local searching, capturing, allow_search, allow_capture, updated
+            function bridge:call(slot, id, op, args)
+                if op == "selectSearch" then searching = true end
+                return call(self, slot, id, op, args)
+            end
+            function bridge:capture(...)
+                if searching then capturing = true end
+                return capture(self, ...)
+            end
+            function bridge:poll(timeout)
+                if (searching and not allow_search) or (capturing and not allow_capture) then
+                    assert.equal(0, timeout, "a pending search switch used a blocking poll")
+                    return nil
+                end
+                return poll(self, timeout)
+            end
+            local function run_until(check)
+                local deadline = WebRenderer.clock() + 4
+                while not check() and WebRenderer.clock() < deadline do UIManager:runTasks() end
+                assert.truthy(check(), "the search switch did not advance")
+            end
+            box:selectSearch({ tab = 1 }, function() updated = true end)
+            run_until(function() return searching end)
+            local ui_ran
+            UIManager:nextTick(function() ui_ran = true end)
+            UIManager:runTasks()
+            assert.is_true(ui_ran)
+            assert.equal(before, box.bb)
+            assert.equal(0, box.entry.search.view.scope)
+            allow_search = true
+            run_until(function() return capturing end)
+            assert.equal(before, box.bb)
+            assert.is_nil(updated)
+            allow_capture = true
+            run_until(function() return updated end)
+            assert.equal(1, box.entry.search.view.scope)
+            assert.equal("equals", box.entry.search.view.mode)
+            assert.are_not.equal(before, box.bb)
+
+            searching, capturing, allow_capture = false, false, false
+            box:selectSearch({ mode = "starts" }, function() error("updated a closed popup") end)
+            run_until(function() return capturing end)
+            w:free()
+            w = nil
+            allow_capture = true
+            run_until(function() return next(renderer.jobs) == nil end)
+            assert.equal(live, Blitbuffer.live)
+        end)
+        bridge.android, bridge.call, bridge.poll, bridge.capture = android, call, poll, capture
+        if w then w:free() end
+        UIManager:runTasks()
+        renderer.schedule, renderer.unschedule = schedule, unschedule
+        assert(ok, err)
+    end)
+
+    it("prepares single-result Monokakido tabs after painting and reuses their pages on the first tap", function()
+        local schedule, unschedule = renderer.schedule, renderer.unschedule
+        local android, capture, call, load = bridge.android, bridge.capture, bridge.call, bridge.load
+        local expire
+        renderer.schedule = function(delay, fn)
+            if delay > 1 then expire = fn else UIManager:scheduleIn(delay, fn) end
+        end
+        renderer.unschedule = function(fn)
+            if fn == expire then expire = nil else UIManager:unschedule(fn) end
+        end
+        bridge.android = { jni = { attach = function() end } }
+        local live = Blitbuffer.live
+        local w
+        local ok, err = pcall(function()
+            local draws, preview_ops, preview_loads = {}, {}, 0
+            local preview_slot = renderer.max_slots + 1
+            function bridge:load(slot, ...)
+                if slot == preview_slot then preview_loads = preview_loads + 1 end
+                return load(self, slot, ...)
+            end
+            function bridge:call(slot, id, op, args)
+                if slot == preview_slot and (op == "setEntry" or op == "selectSearch" or op == "ping") then
+                    preview_ops[#preview_ops + 1] = op
+                end
+                return call(self, slot, id, op, args)
+            end
+            function bridge:capture(slot, ...)
+                draws[#draws + 1] = slot
+                return capture(self, slot, ...)
+            end
+            w = widget_for([[
+                <div data-mk-dynamic-command="TEST">
+                  <section class="mk-dynamic-panel" data-mode="equals" data-query="word">
+                    <nav class="mk-search-tablist">
+                      <button aria-selected="true">Word<span class="mk-search-tab-count">1</span></button>
+                      <button aria-selected="false">Phrase<span class="mk-search-tab-count">1</span></button>
+                      <button aria-selected="false">Example<span class="mk-search-tab-count">1</span></button>
+                      <button aria-selected="false">Collocation<span class="mk-search-tab-count">2</span></button>
+                    </nav>
+                    <ul class="mk-dynamic-list"><li><a href="entry://word" data-result-key="word">Word</a></li></ul>
+                  </section>
+                </div>
+                <script>
+                  window.monokakidoSearch = { mount: function (_, opts) {
+                    var panel = opts.command.firstElementChild;
+                    var tabs = panel.querySelectorAll("nav > button");
+                    var hrefs = ["word", "word#phrase", "example", "word#collocation"];
+                    tabs.forEach(function (button, index) {
+                      button.onclick = function () {
+                        tabs.forEach(function (other) { other.setAttribute("aria-selected", String(other === button)); });
+                        var link = panel.querySelector("a");
+                        link.href = "entry://" + hrefs[index];
+                        link.textContent = hrefs[index];
+                        var article = document.getElementById("mdict-inline-article");
+                        // The export can estimate a different list height while the current article is mounted.
+                        panel.style.setProperty("--mk-dynamic-list-height", article ? "300px" : "220px");
+                        if (index === 1 && article && article.dataset.href === "entry://example") {
+                          panel.style.color = "red";
+                        }
+                      };
+                    });
+                    return true;
+                  } };
+                </script>]], {
+                doc = { search = "monokakido" },
+                search = { kind = "monokakido", native = true, query = "word", view = { mode = "equals" } },
+                inline_article = function(href)
+                    if href == "entry://word" then return { html = "<p>Word article</p>" } end
+                    if href == "entry://example" then return { html = '<p><a href="entry://other">Example article</a></p>' } end
+                end,
+            })
+            local box = w.htmlbox_widget
+            assert.same({}, draws)
+            box:_render()
+            local first_slot, before = box.slot, box.bb:digest()
+            assert.same({ first_slot.id }, draws)
+            assert.same({}, preview_ops)
+            local function run_until(check)
+                local timeout = WebRenderer.clock() + 5
+                while not check() and WebRenderer.clock() < timeout do UIManager:runTasks() end
+                assert.truthy(check(), "the tab job did not advance")
+            end
+            run_until(function() return #draws == 3 and not box.tab_preview_job end)
+            assert.same({ first_slot.id, preview_slot, preview_slot }, draws)
+            assert.same({ "setEntry", "selectSearch" }, preview_ops)
+            local retained, first_expiry = renderer.slots[preview_slot], expire
+            assert.truthy(retained)
+            assert.truthy(first_expiry)
+            assert.is_nil(retained.job)
+            assert.equal(1, preview_loads)
+            assert.equal(first_slot, box.slot)
+            assert.equal(0, box.entry.search.view.scope)
+            assert.equal(before, box.bb:digest())
+            assert.is_nil(box.tab_previews[3])
+
+            local function select(tab, link)
+                local expected = box.tab_previews[tab].bb
+                local updated
+                box:selectSearch({ tab = tab }, function() updated = true end)
+                run_until(function() return updated end)
+                assert.equal(tab, box.entry.search.view.scope)
+                assert.equal(first_slot, box.slot)
+                assert.same({ first_slot.id, preview_slot, preview_slot }, draws)
+                assert.equal(expected, box.page_cache[1])
+                assert.equal(link, assert(renderer:links(box.slot))[1].uri)
+            end
+            select(1, "entry://word#phrase")
+            select(2, "entry://other")
+
+            -- A real style change while opening the tab requires a fresh capture.
+            box:stopWork()
+            box:_render()
+            run_until(function() return #draws == 4 and not box.tab_preview_job end)
+            assert.truthy(box.tab_previews[1])
+            assert.equal(retained, renderer.slots[preview_slot])
+            assert.equal(1, preview_loads)
+            assert.truthy(expire)
+            assert.are_not.equal(first_expiry, expire)
+            first_expiry()
+            assert.equal(retained, renderer.slots[preview_slot])
+            local updated
+            box:selectSearch({ tab = 1 }, function() updated = true end)
+            run_until(function() return updated end)
+            assert.same({ first_slot.id, preview_slot, preview_slot, preview_slot, first_slot.id }, draws)
+            w:free()
+            w = nil
+            run_until(function() return next(renderer.jobs) == nil end)
+            expire()
+            assert.is_nil(renderer.slots[preview_slot])
+            assert.equal(live, Blitbuffer.live)
+        end)
+        if expire then expire() end
+        bridge.android, bridge.capture, bridge.call, bridge.load = android, capture, call, load
+        if w then w:free() end
+        UIManager:runTasks()
+        renderer.schedule, renderer.unschedule = schedule, unschedule
+        assert(ok, err)
+    end)
+
     it("paginates a long entry and renders its pages", function()
         local live = Blitbuffer.live
         local w = widget_for(entry("long"))

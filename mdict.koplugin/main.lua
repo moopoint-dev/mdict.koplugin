@@ -70,6 +70,21 @@ local function save_settings(flush)
 end
 state.saveSettings = save_settings
 
+local PREVIEW_IDLE_DELAY = 3
+
+local function stop_idle_preview(discard)
+    local idle = state.idle_preview
+    if not idle and not discard then return end
+    if idle then
+        UIManager:unschedule(idle.start)
+        UIManager.event_hook:unregister("InputEvent", idle.input)
+        state.idle_preview = nil
+    end
+    local renderer = require("renderers/manager").renderer
+    if renderer then renderer:cancelPreviewPreload(discard) end
+end
+state.stopIdlePreview = stop_idle_preview
+
 local function dict_dirs()
     local data = G_defaults:readSetting("STARDICT_DATA_DIR") or os.getenv("STARDICT_DATA_DIR")
         or DataStorage:getDataDir() .. "/data/dict"
@@ -140,8 +155,43 @@ function MDict:onNetworkConnected()
     UIManager:scheduleIn(5, function() Updater.autoCheck("network") end)
 end
 
+function MDict:onReaderReady()
+    local ui = self.ui
+    if state.idle_preview or not (ui and ui.document and state.library and UIManager.event_hook)
+            or settings().renderer == "mupdf" or not require("renderers/android_bridge").isAvailable()
+            or not require("renderers/preview_preload").exists(state.library) then return end
+    local idle = {}
+    local Manager = require("renderers/manager")
+    idle.start = function()
+        if UIManager:getTopmostVisibleWidget() ~= (ui.dialog or ui) then return end
+        idle.attempted = true
+        Manager.preloadPreview(state)
+    end
+    idle.input = function()
+        if idle.attempted then
+            -- Let the foreground have the browser as soon as the reader interacts.
+            if Manager.renderer then Manager.renderer:cancelPreviewPreload() end
+        else
+            UIManager:unschedule(idle.start)
+            UIManager:scheduleIn(PREVIEW_IDLE_DELAY, idle.start)
+        end
+    end
+    state.idle_preview = idle
+    UIManager.event_hook:register("InputEvent", idle.input)
+    UIManager:scheduleIn(PREVIEW_IDLE_DELAY, idle.start)
+end
+
 function MDict:onResume()
     UIManager:scheduleIn(30, function() Updater.autoCheck("resume") end)
+    self:onReaderReady()
+end
+
+function MDict:onSuspend()
+    stop_idle_preview(true)
+end
+
+function MDict:onCloseDocument()
+    stop_idle_preview(true)
 end
 
 --- Tells the reader when a dictionary they looked something up in has finished indexing,
@@ -579,6 +629,7 @@ function MDict:folderItems()
 end
 
 function MDict:onExit()
+    stop_idle_preview(true)
     require("renderers/manager").shutdown()
     if state.library then state.library:closeAll() end
 end

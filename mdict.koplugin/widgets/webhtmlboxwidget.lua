@@ -61,6 +61,8 @@ function WebHtmlBoxWidget:_avoid()
 end
 
 function WebHtmlBoxWidget:_layout()
+    self:_stopWarmingEnds()
+    self:_clearTabPreviews()
     local slot, err = self.renderer:document(self.doc, self.dimen.w, self.dimen.h, self:_avoid())
     if not slot then return nil, err end
     local info
@@ -73,19 +75,37 @@ function WebHtmlBoxWidget:_layout()
     self.trace = self.trace or slot.trace
     slot.owner = self
     self.slot, self.slot_key = slot, slot.key
+    if self.help_open then
+        self.help_open = nil
+        self:_dropPages()
+    end
     self.page_count = math.max(1, info.pages or 1)
     self.vertical = info.vertical and true or false
     self.mode = info.mode
     self.scrollable = self.mode == "search" or self.mode == "topic"
+    self.search_controls = info.searchControls
+    self.has_preview_matches = info.hasPreviewMatches
+    self.warm_ends = info.warmEnds
     if info.searchView and self.entry.search then self.entry.search.view = info.searchView end
     self.anchor_page = info.anchorPage and info.anchorPage >= 0 and info.anchorPage + 1 or nil
     self.scripts = info.scripts -- the entry's scripts may want taps on links
     return true
 end
 
+function WebHtmlBoxWidget:_updateSearchPages()
+    if self.mode ~= "search-pages" or not self.slot.pages then return end
+    local view = self.entry.search.view
+    if view and self.slot.search_rows then view.rows = math.max(view.rows or 0, self.slot.search_rows) end
+    local pages = math.max(self.page_number, self.slot.pages)
+    if pages == self.page_count then return end
+    self.page_count = pages
+    if self.on_page_count_changed then self:on_page_count_changed() end
+end
+
 -- The pager is shared: another popup (a nested lookup) may have laid out
 -- another entry since, or the slot may hold another dictionary now.
 function WebHtmlBoxWidget:_ensure()
+    if self.search_job and self.renderer:_job() ~= self.search_job then return end
     -- the next page may be being drawn in the background: let it finish first
     local job = self.page_job
     if job and not job.done and self.renderer:_job() ~= job then self.renderer:finishJob(job) end
@@ -100,6 +120,16 @@ function WebHtmlBoxWidget:_dropPages()
     self.page_cache, self.page_order, self.page_stale = {}, {}, {}
     self.links_cache = {}
     self.find_index = nil
+    self.inline_page_key = nil
+end
+
+function WebHtmlBoxWidget:setPageNumber(page)
+    if self.search_job then return end
+    if self.help_open and page ~= self.page_number then
+        self.help_open = nil
+        self:_dropPages()
+    end
+    return HtmlBoxWidget.setPageNumber(self, page)
 end
 
 -- Pages are kept by last use: turning back and forth stays on cached pages.
@@ -113,9 +143,24 @@ local function touch(order, n)
     order[#order + 1] = n
 end
 
+function WebHtmlBoxWidget:_newPageBuffer()
+    return Blitbuffer.new(self.dimen.w, self.dimen.h, self.grey_pages and Blitbuffer.TYPE_BB8 or Blitbuffer.TYPE_BBRGB32)
+end
+
+function WebHtmlBoxWidget:_capturePage(n, bb, slot)
+    -- The renderer draws RGBA even when the cached page is greyscale.
+    local target = self.grey_pages and Blitbuffer.new(self.dimen.w, self.dimen.h, Blitbuffer.TYPE_BBRGB32) or bb
+    local called, ok, err, timing = pcall(self.renderer.renderPage, self.renderer, slot or self.slot, n - 1, target.data)
+    if target ~= bb then
+        if called and ok then bb:blitFrom(target, 0, 0, 0, 0, self.dimen.w, self.dimen.h) end
+        target:free()
+    end
+    return called, ok, err, timing
+end
+
 function WebHtmlBoxWidget:_pageBb(n)
     local bb = self.page_cache[n]
-    if bb and not self.page_stale[n] then
+    if bb and (not self.page_stale[n] or self.search_job) then
         touch(self.page_order, n)
         return bb
     end
@@ -125,27 +170,21 @@ function WebHtmlBoxWidget:_pageBb(n)
     if bb and not self.page_stale[n] then return bb end
     local cached = bb ~= nil
     if cached then logger.info("MDict: drawing page", n, "again: it was captured before the WebView had drawn it") end
-    bb = bb or Blitbuffer.new(self.dimen.w, self.dimen.h, self.grey_pages and Blitbuffer.TYPE_BB8 or Blitbuffer.TYPE_BBRGB32)
+    bb = bb or self:_newPageBuffer()
     local timing
     if ok then
-        -- renderers draw RGBA; a grey page gets it through a buffer of its own while drawn
-        local target = bb
-        if self.grey_pages then
-            target = Blitbuffer.new(self.dimen.w, self.dimen.h, Blitbuffer.TYPE_BBRGB32)
-        end
         local called
-        called, ok, err, timing = pcall(self.renderer.renderPage, self.renderer, self.slot, n - 1, target.data)
-        if target ~= bb then
-            if called and ok then bb:blitFrom(target, 0, 0, 0, 0, self.dimen.w, self.dimen.h) end
-            target:free()
-        end
+        called, ok, err, timing = self:_capturePage(n, bb)
         if not called then
             if not cached then bb:free() end
             error(ok, 0)
         end
     end
     -- a page laid out ahead gets its links now (in the background job); a shown one just after
-    if ok and self.background then self:_readLinks(n) end
+    if ok then
+        self:_updateSearchPages()
+        if self.background then self:_readLinks(n) end
+    end
     if not ok then
         logger.warn("MDict: page render failed:", err)
         bb:fill(Blitbuffer.COLOR_WHITE)
@@ -164,7 +203,8 @@ function WebHtmlBoxWidget:_pageBb(n)
     end
     -- captured before the WebView had drawn the page (after a picture viewer closes, that
     -- can take seconds on e-readers): shown if it is wanted now, and drawn again
-    self.page_stale[n] = ok and timing and timing.via == "timeout" or nil
+    self.page_stale[n] = ok and (self.slot.page_pending or timing and timing.via == "timeout") or nil
+    if n == 1 then self.inline_page_key = not self.page_stale[n] and timing and timing.inline_page_key or nil end
     touch(self.page_order, n)
     if cached then return bb end
     self.page_cache[n] = bb
@@ -178,14 +218,15 @@ function WebHtmlBoxWidget:_pageBb(n)
     return bb
 end
 
-function WebHtmlBoxWidget:_render()
+function WebHtmlBoxWidget:_render(prepared)
     if self.bb then return end
     local n = self.page_number
+    if self.search_controls and self.entry.search.view then self.entry.search.view.page = n - 1 end
     -- the way the reader turns pages
     local turned = self.shown_page and n ~= self.shown_page
     if turned then self.turn_step = n < self.shown_page and -1 or 1 end
     self.shown_page = n
-    local page = self:_pageBb(n)
+    local page = prepared or self:_pageBb(n)
     -- the cached page stays clean; highlights go on a copy
     self.bb = page:copy()
     if self.highlight_text_selection and self.highlight_rects then
@@ -193,12 +234,16 @@ function WebHtmlBoxWidget:_render()
             self.bb:darkenRect(rect.x, rect.y, rect.w, rect.h, self.highlight_lighten_factor)
         end
     end
+    if self.search_job then return end
+    self:_warmEnds()
+    self:_prepareSearchTabs()
     -- render the next page (in the way the reader turns) while the reader looks at this one
     local nxt = n + (self.turn_step or 1)
     local function next_page()
         -- A turn can finish this job itself. In that case draw the page this job was
         -- scheduled for, before _pageBb checks the cache again.
-        if not self.freed and (self.page_number == n or self.page_number == nxt)
+        -- Preparing another page scrolls the WebView and closes a help tooltip.
+        if not self.freed and not self.help_open and (self.page_number == n or self.page_number == nxt)
                 and nxt >= 1 and nxt <= self.page_count and (not self.page_cache[nxt] or self.page_stale[nxt])
                 and self.slot and self.slot.owner == self then
             self:_pageBb(nxt)
@@ -213,7 +258,7 @@ function WebHtmlBoxWidget:_render()
             -- Kindle keeps its usual delay when opening or redrawing an article. Start
             -- the next capture immediately after a page turn, using the same browser slot.
             local early = bridge.android or (bridge.kindle and turned)
-            local capture_ahead = early and nxt >= 1 and nxt <= self.page_count
+            local capture_ahead = early and not self.help_open and nxt >= 1 and nxt <= self.page_count
                 and (not self.page_cache[nxt] or self.page_stale[nxt])
             local delay = stale and 0.5 or (capture_ahead and 0 or 0.3)
             local job
@@ -242,6 +287,128 @@ function WebHtmlBoxWidget:_render()
         end
         UIManager:scheduleIn(0.3, self._prefetch)
     end
+end
+
+function WebHtmlBoxWidget:_warmEnds()
+    if not self.warm_ends or self.warm_ends_job or self.background or self.page_stale[self.page_number]
+            or self.entry.search.view.mode ~= "equals" then return end
+    local renderer, slot, key = self.renderer, self.slot, self.slot_key
+    -- Give the first paint and any page capture ahead a chance to finish.
+    self.warm_ends_job = renderer:startJob(function(job)
+        while not (job.cancelled or self.freed or self.background) and slot.owner == self
+                and renderer.slots[slot.id] == slot and slot.key == key do
+            if not self.page_job then
+                local r = renderer:op(slot.id, "warmEnds")
+                if not (r and r.more) then
+                    self.warm_ends = nil
+                    return
+                end
+            end
+            coroutine.yield()
+        end
+    end, function(job)
+        if self.warm_ends_job == job then self.warm_ends_job = nil end
+    end, 0.8)
+end
+
+function WebHtmlBoxWidget:_stopWarmingEnds()
+    if not self.warm_ends_job then return end
+    self.renderer:cancelJob(self.warm_ends_job)
+    self.warm_ends_job = nil
+end
+
+function WebHtmlBoxWidget:_prepareSearchTabs()
+    local renderer = self.renderer
+    local search = self.entry.search
+    local view = search and search.view
+    if self.background or self.tab_preview_job or self.page_stale[self.page_number]
+            or not (renderer.bridge.android and renderer.schedule and self.search_controls
+                and self.doc.search == "monokakido" and view and view.mode == "equals") then return end
+
+    local previews, tabs = self.tab_previews or {}, {}
+    for _, tab in ipairs(self.search_controls.tabs) do
+        if (tab.label == "Phrase" or tab.label == "Example") and tab.count == 1 and not tab.selected
+                and previews[tab.id] == nil then
+            tabs[#tabs + 1] = tab.id
+            if #tabs == 2 then break end
+        end
+    end
+    if #tabs == 0 then return end
+    self.tab_previews = previews
+    local active_slot, active_key = self.slot, self.slot_key
+    local page
+    self.tab_preview_job = renderer:startJob(function(job)
+        while self.search_job and not job.cancelled do coroutine.yield() end
+        if job.cancelled or active_slot.owner ~= self or active_slot.key ~= active_key then return end
+        local snapshot
+        if self.has_preview_matches then
+            snapshot = renderer:op(active_slot.id, "previewMatches", { query = search.query }, 0.25)
+        end
+        local slot = renderer:document(self.doc, self.dimen.w, self.dimen.h, nil, true)
+        if not slot then return end
+        -- A warm preview document can lay out alongside the next-page capture.
+        -- Give that capture priority over a fresh search runtime's startup.
+        while self.search_job or (slot.trace.load and self.page_job) do
+            if job.cancelled then return end
+            coroutine.yield()
+        end
+        local entry = {}
+        for k, v in pairs(self.entry) do entry[k] = v end
+        entry.search = {
+            kind = search.kind, native = search.native, query = search.query,
+            view = { mode = view.mode, exactCase = view.exactCase, scope = tabs[1] },
+        }
+        local ready = renderer:setEntry(slot, entry, tabs[1], snapshot and snapshot.matches)
+        if not ready or math.abs((ready.width or 0) - self.dimen.w) > 2
+                or math.abs((ready.height or 0) - self.dimen.h) > 2 then return end
+        local captured = false
+        for _, tab in ipairs(tabs) do
+            while self.search_job do
+                if job.cancelled then return end
+                coroutine.yield()
+            end
+            if job.cancelled or slot.lost then return end
+            previews[tab] = false -- attempt each tab once per lookup
+            if self.entry.search.view.scope ~= tab then
+                if not ready.searchView or ready.searchView.scope ~= tab then
+                    ready = renderer:selectSearch(slot, { tab = tab, prepareFirstPage = true, previewTab = tab })
+                    if not ready then return end
+                end
+                if ready.pageReady and ready.previewKey then
+                    page = self:_newPageBuffer()
+                    local called, ok, _, timing = self:_capturePage(1, page, slot)
+                    if not called then error(ok, 0) end
+                    if ok and not slot.page_pending and not (timing and timing.via == "timeout") then
+                        previews[tab] = { bb = page, key = ready.previewKey }
+                        captured = true
+                    else
+                        page:free()
+                    end
+                    page = nil
+                end
+            end
+        end
+        if captured and self.on_preview_ready then
+            local remember = self.on_preview_ready
+            self.on_preview_ready = nil
+            remember()
+        end
+        return captured
+    end, function(job)
+        if page then page:free() end
+        if self.tab_preview_job == job then self.tab_preview_job = nil end
+    end, 0.1)
+end
+
+function WebHtmlBoxWidget:_clearTabPreviews()
+    if self.tab_preview_job then
+        self.renderer:cancelJob(self.tab_preview_job)
+        self.tab_preview_job = nil
+    end
+    for _, preview in pairs(self.tab_previews or {}) do
+        if preview then preview.bb:free() end
+    end
+    self.tab_previews = nil
 end
 
 -- Draws shown page n again after it was captured too early. True once it is right.
@@ -306,6 +473,9 @@ end
 --- Stops drawing pages ahead (the widget is put aside, its pages kept).
 function WebHtmlBoxWidget:stopWork()
     self:freeBb()
+    self:_stopWarmingEnds()
+    self:_clearTabPreviews()
+    if self.search_job then self.renderer:cancelJob(self.search_job) end
     if self._prefetch then
         UIManager:unschedule(self._prefetch)
         self._prefetch = nil
@@ -330,8 +500,8 @@ function WebHtmlBoxWidget:_links()
     local n = self.page_number
     if not self.links_cache[n] then
         if not self:_ensure() then return {} end
-        local ok = self.renderer:op(self.slot.id, "showPage", { page = n - 1 })
-        self.slot.page = ok and ok.page or nil
+        self.renderer:showPage(self.slot, n - 1)
+        self:_updateSearchPages()
         local links, err = self.renderer:links(self.slot)
         if not links then
             -- not kept: a page whose links could not be read once would ignore taps on them
@@ -374,9 +544,11 @@ function WebHtmlBoxWidget:onTapText(arg, ges)
         logger.info("MDict: tap outside the entry at", ges.pos.x, ges.pos.y)
         return
     end
-    -- A control can open a menu over result links. Give the visible control
-    -- the tap before considering the link ranges beneath it.
-    if self.scrollable and self:_tapEntry(pos) then return true end
+    if self.search_job then return true end
+    -- Scrollable results and HKOUP's floating script switch can have
+    -- controls over result links. Offer the tap to the visible control first.
+    local offer_controls = self.scrollable or self.search_controls and self.doc.search == "hkoup"
+    if offer_controls and self:_tapEntry(pos) then return true end
     if not G_reader_settings:isFalse("tap_to_follow_links") then
         local link, away = self:getLinkByPosition(pos)
         -- (for reports of taps that missed: where it was, and what the page's links are; taps
@@ -413,7 +585,7 @@ function WebHtmlBoxWidget:onTapText(arg, ges)
             end
         end
     end
-    if not self.scrollable then return self:_tapEntry(pos) end
+    if not offer_controls then return self:_tapEntry(pos) end
 end
 
 -- A tap on something interactive in the entry (an expandable section): the
@@ -422,8 +594,7 @@ end
 function WebHtmlBoxWidget:_tapEntry(pos, link)
     if not self:_ensure() then return end
     if self.slot.page ~= self.page_number - 1 then
-        local r = self.renderer:op(self.slot.id, "showPage", { page = self.page_number - 1 })
-        self.slot.page = r and r.page or nil
+        self.renderer:showPage(self.slot, self.page_number - 1)
     end
     local res = self.renderer:tap(self.slot, math.floor(pos.x), math.floor(pos.y), link)
     if not (res and res.handled) then return end
@@ -463,19 +634,121 @@ function WebHtmlBoxWidget:scrollPane(direction)
     if res and res.handled then return self:_showEntryChange(res) end
 end
 
-function WebHtmlBoxWidget:_showEntryChange(res)
+function WebHtmlBoxWidget:selectSearch(change, on_changed)
+    if self.freed or self.search_job then return end
+    local renderer = self.renderer
+    local function show(res, page, stale)
+        if not (res and res.handled) then return end
+        self:_showEntryChange(res, page, stale)
+        if on_changed then on_changed() end
+        return true
+    end
+    if not (renderer.bridge.android and renderer.schedule and self.doc.search == "monokakido") then
+        if not self:_ensure() then return end
+        local res, err = renderer:selectSearch(self.slot, change)
+        if err then logger.warn("MDict: could not change search controls:", err) end
+        return show(res)
+    end
+
+    -- Pending index loads are shared with the requested mode.
+    self:_stopWarmingEnds()
+    if change.tab == nil then self:_clearTabPreviews() end
+    -- Discard an unstarted prefetch. Let an in-flight one drain before changing
+    -- the same WebView, so it cannot scroll the new results after the switch.
+    local prefetch = self.page_job
+    if prefetch and not prefetch.done then
+        renderer:cancelJob(prefetch)
+        if not prefetch.started then renderer:finishJob(prefetch) end
+    end
+    local slot, page, stale
+    self.search_job = renderer:startJob(function(job)
+        while prefetch and not prefetch.done and not job.cancelled do coroutine.yield() end
+        local old_slot = self.slot
+        local old_page_key = old_slot and old_slot.owner == self and old_slot.key == self.slot_key
+            and self.page_cache[1] and not self.page_stale[1] and self.inline_page_key
+        if job.cancelled or not self:_ensure() then return end
+        slot = self.slot
+        slot.job = job
+        local previews = self.tab_previews
+        local preview = previews and previews[change.tab]
+        local res, err = renderer:selectSearch(slot, {
+            tab = change.tab, mode = change.mode, exactCase = change.exactCase,
+            keepInlineArticle = true, prepareFirstPage = true,
+            inlinePageKey = old_slot == slot and old_page_key or nil,
+            previewTab = preview and change.tab or nil,
+        })
+        if not (res and res.handled) then return res, err end
+        if res.reusedInlinePage then return res end
+
+        if preview then
+            previews[change.tab] = false
+            if res.pageReady and res.previewKey == preview.key then
+                page = preview.bb
+                return res
+            end
+            preview.bb:free()
+        end
+
+        -- Keep the previous page and header visible until the new one is drawn.
+        page = self:_newPageBuffer()
+        local called, ok, capture_err, timing = self:_capturePage((res.page or 0) + 1, page)
+        if not called then error(ok, 0) end
+        if not ok then return nil, capture_err end
+        res.page = slot.page or res.page
+        stale = slot.page_pending or timing and timing.via == "timeout"
+        res.inlinePageKey = not stale and timing and timing.inline_page_key or nil
+        return res
+    end, function(job)
+        self.search_job = nil
+        if not (job.cancelled or self.freed) and job.ok and show(job.result, page, stale) then return end
+        if page then page:free() end
+        if slot and (job.cancelled or not job.ok or not job.result) then
+            -- The browser may already have changed modes. Restore the previous
+            -- view from the entry the next time this widget needs the slot.
+            slot.key, slot.ready = nil, false
+        end
+        if not job.cancelled and job.err then logger.warn("MDict: could not change search controls:", job.err) end
+    end)
+    local current = self.slot
+    if current and current.owner == self and renderer.slots[current.id] == current then
+        current.job = self.search_job
+    end
+end
+
+function WebHtmlBoxWidget:_showEntryChange(res, prepared, stale)
     if res.searchView and self.entry.search then self.entry.search.view = res.searchView end
+    if res.searchControls then
+        self.search_controls = res.searchControls
+        self.has_preview_matches = res.hasPreviewMatches
+    end
     if res.topicScroll then self.entry.topic_scroll = res.topicScroll end
+    local page_key, links = res.inlinePageKey, nil
+    if res.reusedInlinePage then
+        -- Keep the first image and its link coordinates. Other pages can be
+        -- prepared again for the result after the reader switches modes.
+        prepared, links = self.page_cache[1], self.links_cache[1]
+        self.page_cache[1] = nil
+        page_key = self.inline_page_key
+    end
     self:_dropPages()
+    self.help_open = res.helpOpen
     self.page_count = math.max(1, res.pages or 1)
     self.anchor_page = nil
     self:clearHighlight()
     self.page_number = (res.page or 0) + 1
+    if prepared then
+        self.page_cache[self.page_number] = prepared
+        self.page_order[1] = self.page_number
+        self.page_stale[self.page_number] = stale or nil
+        self.links_cache[self.page_number] = links
+        if self.page_number == 1 then self.inline_page_key = page_key end
+        self:_updateSearchPages()
+    end
     if self.on_relayout then
-        self.on_relayout()
+        self.on_relayout(prepared)
     else
         self:freeBb()
-        self:_render()
+        self:_render(prepared)
         UIManager:setDirty(self.dialog, function() return "partial", self.dimen end)
     end
     return true

@@ -119,7 +119,11 @@ function WebScrollWidget:init()
     -- htmlbox_widget is already laid out by create()
     local box = self.htmlbox_widget
     box.on_page_jump = function(page) self:jumpToPage(page) end
-    box.on_relayout = function() self:_relayout() end
+    box.on_relayout = function(prepared) self:_relayout(prepared) end
+    box.on_page_count_changed = function()
+        self.v_scroll_bar.enable = box.page_count > 1
+        self:_updateScrollBar()
+    end
     local scroll_callback = function(ratio) self:scrollToRatio(ratio) end
     if box.vertical then
         self.v_scroll_bar = RtlScrollBar:new{
@@ -178,6 +182,7 @@ function WebScrollWidget:_flashTurn(before)
 end
 
 function WebScrollWidget:scrollText(direction)
+    if self.htmlbox_widget.search_job then return true end
     if self.htmlbox_widget.scrollable then
         return self.htmlbox_widget:scrollPane(direction)
     end
@@ -187,16 +192,19 @@ function WebScrollWidget:scrollText(direction)
 end
 
 function WebScrollWidget:onScrollUp()
+    if self.htmlbox_widget.search_job then return true end
     if self.htmlbox_widget.scrollable then return self:scrollText(-1) end
     return ScrollHtmlWidget.onScrollUp(self)
 end
 
 function WebScrollWidget:onScrollDown()
+    if self.htmlbox_widget.search_job then return true end
     if self.htmlbox_widget.scrollable then return self:scrollText(1) end
     return ScrollHtmlWidget.onScrollDown(self)
 end
 
 function WebScrollWidget:scrollToRatio(ratio)
+    if self.htmlbox_widget.search_job then return end
     local before = self.htmlbox_widget.page_number
     ScrollHtmlWidget.scrollToRatio(self, ratio)
     self:_flashTurn(before)
@@ -204,6 +212,7 @@ end
 
 function WebScrollWidget:jumpToPage(page)
     local box = self.htmlbox_widget
+    if box.search_job then return end
     page = math.max(1, math.min(box.page_count, page))
     if page == box.page_number then return end
     box:setPageNumber(page)
@@ -214,12 +223,12 @@ function WebScrollWidget:jumpToPage(page)
 end
 
 -- The entry changed size (a section was opened): new page count, same widget.
-function WebScrollWidget:_relayout()
+function WebScrollWidget:_relayout(prepared)
     local box = self.htmlbox_widget
     self.v_scroll_bar.enable = box.page_count > 1
     self:_updateScrollBar()
     box:freeBb()
-    box:_render()
+    box:_render(prepared)
     UIManager:setDirty(self.dialog, function() return "partial", self.dimen end)
 end
 

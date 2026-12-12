@@ -28,6 +28,8 @@ WebRenderer.LOAD_TIMEOUT = 8
 WebRenderer.OP_TIMEOUT = 8
 WebRenderer.PROBE_TIMEOUT = 5 -- the whole batch; unfinished dictionaries remain visible
 WebRenderer.CAPTURE_TIMEOUT = 6 -- more than the Java side waits (3 s): the page memory must outlive it
+WebRenderer.PREVIEW_IDLE_TIMEOUT = 10 * 60
+WebRenderer.SLOW_PREVIEW_CAPTURE_MS = 250
 
 local monotonic = require("mdict/clock")
 
@@ -93,14 +95,47 @@ function WebRenderer:_nextId()
     return self.next_id
 end
 
+function WebRenderer:_cancelPreviewExpiry(slot)
+    local expire = slot.preview_expiry
+    slot.preview_expiry = nil
+    if expire and self.unschedule then self.unschedule(expire) end
+end
+
 -- Retire the slot object too, so a popup or a suspended job holding it sees the loss.
 function WebRenderer:_forgetSlot(slot, reason)
     if not slot or self.slots[slot.id] ~= slot then return end
+    self:_cancelPreviewExpiry(slot)
     self.slots[slot.id] = nil
     slot.key, slot.ready, slot.lost = nil, false, reason
     for i = #self.events, 1, -1 do
         if self.events[i].slot == slot.id then table.remove(self.events, i) end
     end
+end
+
+function WebRenderer:_closePreview(slot)
+    if self.slots[slot.id] ~= slot then return end
+    self:_forgetSlot(slot, "tab preview released")
+    pcall(self.bridge.close, self.bridge, slot.id)
+end
+
+function WebRenderer:_releasePreview(slot, reuse)
+    local renew_in = slot.renew_at and slot.renew_at - monotonic()
+    if not (reuse and slot.key and slot.ready and not slot.renew and (not renew_in or renew_in > 0)) then
+        return self:_closePreview(slot)
+    end
+    -- An older Android bridge still ages its WebView while paused.
+    local idle = math.min(30, renew_in or 30)
+    if self.bridge.preview_pauses_renewal then
+        idle = self.PREVIEW_IDLE_TIMEOUT
+        slot.preview_renew_in, slot.renew_at = renew_in, nil
+    end
+    slot.inline_article = nil
+    if self.bridge.setPreviewPaused then self.bridge:setPreviewPaused(slot.id, true) end
+    local function expire()
+        if slot.preview_expiry == expire then self:_closePreview(slot) end
+    end
+    slot.preview_expiry = expire
+    self.schedule(idle, expire)
 end
 
 function WebRenderer:_resetAndroidSlot(slot, err)
@@ -121,7 +156,11 @@ function WebRenderer:_dispatch(raw)
         local slot = self.slots[ev.slot]
         local file
         local t0 = monotonic()
-        if slot and slot.probe_resource then
+        if slot and slot.preload_current then
+            -- Idle preloads only read extracted assets through Android's cache.
+            -- The implicit page icon is optional. Missing page assets require a fresh load.
+            if ev.path ~= "favicon.ico" then slot.preload_missed = true end
+        elseif slot and slot.probe_resource then
             local rok, res = pcall(slot.probe_resource, ev.path)
             if rok then file = res else self:_log("warn", "resolve failed", ev.path, res) end
         elseif slot and slot.dict_id then
@@ -198,12 +237,13 @@ function WebRenderer:_wait(pred, timeout, slot)
     if stored then return result(stored) end
     while job and not job.sync do
         local ev, err = self.bridge:session(function()
-            while true do
+            local slice_end = monotonic() + WebRenderer.JOB_STEP
+            repeat
                 local raw = self.bridge:poll(0)
                 if not raw then return nil end
                 local e, fatal = offer(raw)
                 if e or fatal then return e, fatal end
-            end
+            until monotonic() >= slice_end
         end)
         if ev or err then return result(ev, err) end
         if monotonic() >= deadline then return result(nil, "timeout") end
@@ -250,6 +290,7 @@ function WebRenderer:startJob(fn, on_done, delay)
     job.co = coroutine.create(function()
         -- cancelled before it began: nothing to wait for
         if job.cancelled then error(WebRenderer.CANCELLED, 0) end
+        job.started = true
         return fn(job)
     end)
     self.jobs[job.co] = job
@@ -273,6 +314,10 @@ function WebRenderer:_resume(job)
     self.jobs[job.co] = nil
     for _, s in pairs(self.slots) do
         if s.job == job then s.job = nil end
+    end
+    local preview = job.preview_slot
+    if preview and self.slots[preview.id] == preview then
+        self:_releasePreview(preview, ok and res == true and not job.cancelled)
     end
     if ok then
         job.ok, job.result, job.err = true, res, err
@@ -433,17 +478,68 @@ function WebRenderer:probeSearch(html, files, books, resolve, cached_roots)
     return results
 end
 
+--- Loads a query-free launcher into the spare preview slot, which pauses on release.
+function WebRenderer:preloadPreview(doc, html, is_current, on_done)
+    if not self.bridge.preview_pause or self.preview_preload or self.slots[self.max_slots + 1] then return end
+    self.preview_preload = self:startJob(function(job)
+        job.preload_current = is_current
+        local slot = self:document(doc, 32, 32, nil, true)
+        if not slot or slot.preload_missed then return end
+        local ready = self:setEntry(slot, {
+            html = html, writing = "horizontal",
+            search = { kind = "monokakido", native = true, query = "", view = { mode = "equals" } },
+        }, 0)
+        return ready ~= nil and not slot.preload_missed
+    end, function(job)
+        self.preview_preload = nil
+        if on_done then on_done(job) end
+    end)
+    return self.preview_preload
+end
+
+function WebRenderer:cancelPreviewPreload(discard)
+    if self.preview_preload then self:cancelJob(self.preview_preload) end
+    if not discard then return end
+    local slot = self.slots[self.max_slots + 1]
+    if not slot then return end
+    if slot.job then self:cancelJob(slot.job) else self:_closePreview(slot) end
+end
+
 --- Makes sure a slot of size w x h (device pixels) holds the document for this dictionary.
 -- doc: { dict_id, cache_root, stylesheets, fonts, user_css, lang, font_aliases, reload }
 -- avoid: slot ids not to use (the one a shown entry is in).
+-- preview: use the tab preview slot for this background job.
 -- Returns the slot, or nil and an error. slot.trace collects timings until the entry is shown.
-function WebRenderer:document(doc, w, h, avoid)
+function WebRenderer:document(doc, w, h, avoid, preview)
     local t0 = monotonic()
     local html, key, files = Document.build(doc)
     key = doc.dict_id .. "\0" .. key
     if doc.search then key = key .. "\0search" end
     if doc.search_template then key = key .. "\0" .. doc.search_template end
-    local slot, cached = self:_slotFor(key, avoid)
+    local slot, cached
+    if preview then
+        -- Reserve one WebView for tab captures outside the regular slot pool.
+        local id, job = self.max_slots + 1, self:_job()
+        slot = self.slots[id]
+        if not job or (slot and slot.job) then return nil, "tab preview slot unavailable" end
+        if slot and slot.preload_current and (slot.preload_missed or not slot.preload_current()) then
+            self:_closePreview(slot)
+            slot = nil
+        end
+        slot = slot or { id = id, preview = true }
+        slot.preload_current = job.preload_current
+        if slot.preview_renew_in then
+            slot.renew_at = monotonic() + slot.preview_renew_in
+            slot.preview_renew_in = nil
+        end
+        if slot.preview_expiry and self.bridge.setPreviewPaused then self.bridge:setPreviewPaused(id, false) end
+        self:_cancelPreviewExpiry(slot)
+        cached = slot.key == key and slot.cache_root == doc.cache_root
+        slot.key, slot.cache_root, slot.job = key, doc.cache_root, job
+        self.slots[id], job.preview_slot = slot, slot
+    else
+        slot, cached = self:_slotFor(key, avoid)
+    end
     if not slot then return nil, "no free slot" end
     slot.trace = { doc = 0 }
     local ok, err = self:_sizeSlot(slot, w, h)
@@ -458,6 +554,11 @@ function WebRenderer:document(doc, w, h, avoid)
         slot.dict_id = doc.dict_id
         ok, err = self:_loadSlot(slot, "https://" .. doc.dict_id .. ".mdict.local/", html, doc.cache_root, files)
         if not ok then return nil, err end
+    end
+    -- The preview checks the viewport size in its setEntry reply.
+    if preview then
+        slot.trace.doc = ms(t0)
+        return slot
     end
     -- the viewport must have the requested size before laying out an entry
     local t = monotonic()
@@ -490,7 +591,7 @@ end
 
 -- Load the selected row only after the export has finished matching. If the
 -- article cannot be loaded, the row remains usable as a link.
-function WebRenderer:_showInlineArticle(slot, result, scroll)
+function WebRenderer:_showInlineArticle(slot, result, view, change)
     if not (result and type(result.inlineHref) == "string" and slot.inline_article) then return end
     local ok, article = pcall(slot.inline_article, result.inlineHref)
     if not ok then self:_log("warn", "inline article lookup failed", article) end
@@ -501,12 +602,24 @@ function WebRenderer:_showInlineArticle(slot, result, scroll)
         stylesheets = json.array(article.stylesheets),
         roundSheets = article.round_sheets,
         flatSheets = article.flat_sheets,
-        scroll = scroll,
+        scroll = view and view.scroll,
+        page = view and view.page,
         writing = article.writing,
+        trackInlinePage = self.bridge.android and true or nil,
+        prepareFirstPage = change and change.prepareFirstPage,
+        previewTab = change and change.previewTab,
         runScripts = article.run_scripts ~= false,
         skipScripts = skipped_scripts(article),
     })
-    if shown and shown.searchView then result.searchView = shown.searchView end
+    result.pageReady = shown and shown.pageReady
+    result.inlinePageKey = shown and shown.inlinePageKey
+    result.previewKey = shown and shown.previewKey
+    if shown then
+        if shown.searchView then result.searchView = shown.searchView end
+        if shown.pages then
+            result.pages, result.page, result.anchorPage = shown.pages, shown.page, shown.page
+        end
+    end
     if err then
         self:_log("warn", "could not show inline article", err)
         self:_resetAndroidSlot(slot, err)
@@ -517,8 +630,10 @@ end
 -- writing: "auto", "horizontal" or "vertical"; pagination: "auto", "columns" or "slices";
 -- clicks: element paths from tap() to activate again (sections the reader opened).
 -- topic_scroll: scroll offset to restore when reopening an Oxford topic list.
+-- preview_tab: prepare the first page of this tab in the temporary preview document.
+-- preview_matches: serialized Equals results from the visible search.
 -- Returns { pages, vertical, mode, anchorPage, width, height } or nil, err.
-function WebRenderer:setEntry(slot, entry)
+function WebRenderer:setEntry(slot, entry, preview_tab, preview_matches)
     if slot.lost then return nil, slot.lost end
     local t0 = monotonic()
     local sent = wall_ms()
@@ -534,14 +649,22 @@ function WebRenderer:setEntry(slot, entry)
         topicScroll = entry.topic_scroll,
         zoom = entry.zoom or 1,
         eink = entry.eink and true or false,
+        warmEnds = self.bridge.android and self.schedule and not slot.preview and true or nil,
+        previewTab = preview_tab,
+        previewMatches = slot.preview and preview_matches or nil,
         runScripts = entry.run_scripts ~= false,
         skipScripts = skipped_scripts(entry),
     }, self.op_timeout)
     if not r then self:_resetAndroidSlot(slot, err) end
-    local view = entry.search and entry.search.view
-    self:_showInlineArticle(slot, r, view and view.scroll)
+    local change = preview_tab ~= nil and { prepareFirstPage = true, previewTab = preview_tab } or nil
+    self:_showInlineArticle(slot, r, entry.search and entry.search.view, change)
     if r and slot.lost then return nil, slot.lost end
-    if r then slot.pages, slot.page = r.pages, nil end
+    if r then
+        slot.pages, slot.page_pending = r.pages, nil
+        slot.page = r.pageReady and r.page or nil
+        slot.search_rows = r.pageReady and r.searchView and r.searchView.rows or nil
+        slot.inline_page_key = r.inlinePageKey
+    end
     if slot.trace then
         slot.trace.entry = (slot.trace.entry or 0) + ms(t0)
         slot.trace.entry_js = r and r.ms
@@ -553,16 +676,25 @@ function WebRenderer:setEntry(slot, entry)
     return r, err
 end
 
+function WebRenderer:showPage(slot, page)
+    local r, err = self:op(slot.id, "showPage", { page = page })
+    slot.page = r and r.page or nil
+    slot.page_pending = r and r.pending or nil
+    slot.search_rows = r and r.rows or nil
+    slot.inline_page_key = r and r.inlinePageKey or nil
+    if r and r.pages then slot.pages = r.pages end
+    return r, err
+end
+
 --- Shows page n (0-based) and draws it into ptr (w*h RGBA). Returns true or nil, err.
 -- Returns true or nil, err; with timings, a third result: { show, capture, wait, draw } in ms.
 function WebRenderer:renderPage(slot, n, ptr)
     if slot.lost then return nil, slot.lost end
     local t0 = monotonic()
     local timing = {}
-    if slot.page ~= n then
-        local r, err = self:op(slot.id, "showPage", { page = n })
+    if slot.page ~= n or slot.page_pending then
+        local r, err = self:showPage(slot, n)
         if not r then return nil, err end
-        slot.page = r.page
     end
     timing.show = ms(t0)
     local t = monotonic()
@@ -571,9 +703,25 @@ function WebRenderer:renderPage(slot, n, ptr)
     local ev, err = self:_wait(function(e) return e.ev == "captured" and e.id == id end, self.capture_timeout, slot)
     if not ev then return nil, err end
     if not ev.ok then return nil, "capture failed" end
-    if ev.renew then slot.renew = true end
+    -- A slow capture can eat up the time gained by keeping a preview WebView.
+    if ev.renew or (slot.preview and ev.wait and ev.wait >= self.SLOW_PREVIEW_CAPTURE_MS) then slot.renew = true end
     timing.capture, timing.wait, timing.draw, timing.via = ms(t), ev.wait, ev.draw, ev.via
+    timing.inline_page_key = slot.inline_page_key
     return true, nil, timing
+end
+
+function WebRenderer:selectSearch(slot, change)
+    local r, err = self:op(slot.id, "selectSearch", change)
+    if not r then self:_resetAndroidSlot(slot, err) end
+    self:_showInlineArticle(slot, r, nil, change)
+    if r and slot.lost then return nil, slot.lost end
+    if r and r.handled then
+        slot.pages, slot.page_pending = r.pages, nil
+        slot.search_rows = r.pageReady and r.searchView and r.searchView.rows or nil
+        slot.page = (r.reusedInlinePage or r.pageReady) and r.page or nil
+        slot.inline_page_key = r.reusedInlinePage and change.inlinePageKey or r.inlinePageKey
+    end
+    return r, err
 end
 
 function WebRenderer:links(slot) return self:op(slot.id, "links") end
@@ -595,7 +743,11 @@ function WebRenderer.linkAt(links, x, y, reach)
 end
 function WebRenderer:textAt(slot, x0, y0, x1, y1) return self:op(slot.id, "textAt", { x0 = x0, y0 = y0, x1 = x1, y1 = y1 }) end
 function WebRenderer:find(slot, term) return self:op(slot.id, "find", { term = term }) end
-function WebRenderer:pageOfAnchor(slot, id) return self:op(slot.id, "pageOfAnchor", { id = id }) end
+function WebRenderer:pageOfAnchor(slot, id)
+    local r, err = self:op(slot.id, "pageOfAnchor", { id = id })
+    if r and r.scrolled then slot.pages, slot.page, slot.page_pending = r.pages, r.page, nil end
+    return r, err
+end
 
 --- A tap at (x, y) on the shown page. Returns { handled = false } when it did nothing,
 -- { handled, same = true } when it was taken but changed nothing, { handled, jump = true, page }
@@ -614,6 +766,8 @@ end
 --- Forgets cached documents (e.g. after settings changed).
 function WebRenderer:invalidate()
     for _, s in pairs(self.slots) do s.key, s.ready, s.held = nil, false, nil end
+    local preview = self.slots[self.max_slots + 1]
+    if preview and not preview.job then self:_closePreview(preview) end
 end
 
 function WebRenderer:close()
@@ -621,7 +775,9 @@ function WebRenderer:close()
         job.cancelled = true
         if job.scheduled and self.unschedule then self.unschedule(job.step) end
     end
-    self.jobs = {}
+    self.jobs, self.preview_preload = {}, nil
+    local preview = self.slots[self.max_slots + 1]
+    if preview then self:_cancelPreviewExpiry(preview) end
     pcall(function() self.bridge:closeAll() end)
     self.slots = {}
     self.events = {}

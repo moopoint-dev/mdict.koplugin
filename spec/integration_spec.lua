@@ -175,6 +175,43 @@ describe("integration", function()
         assert.truthy(result.mdict.html:find('id="example-1"', 1, true))
     end)
 
+    it("enlarges a linked article without looking up the article key as text", function()
+        rd:onHtmlDictionaryLinkTapped("Monokakido Search", { uri = "entry://particularize#example-1" })
+        local results, word = rd.shown.results, rd.shown.word
+        local previous_show = rd.showDict
+        local previous_lookup = rd.startSdcv
+        local lookups, expanded, resumed = 0
+        local ok, err = pcall(function()
+            Integration.state.searchAvailable = function() return true end
+            Integration.state.widget = function(popup, result)
+                if popup.temp_large_window then resumed = popup.mdict_resize_entry end
+                return { htmlbox_widget = { entry = { topic_scroll = 250 } }, free = function() end, result = result }
+            end
+            local popup = DictQuickLookup:new{ word = word, results = results, ui = { dictionary = rd } }
+            rd.showDict = function(self, shown_word, shown_results, ...)
+                previous_show(self, shown_word, shown_results, ...)
+                expanded = DictQuickLookup:new{ word = shown_word, results = shown_results, ui = popup.ui }
+            end
+            rd.startSdcv = function(self, ...)
+                lookups = lookups + 1
+                return previous_lookup(self, ...)
+            end
+            assert.is_true(popup:setTemporaryLargeWindowMode())
+            assert.equal(0, lookups)
+            assert.is_true(expanded.temp_large_window)
+            assert.equal(results, expanded.results)
+            assert.equal("example-1", expanded.results[1].mdict.anchor)
+            assert.equal(results[1], resumed.result)
+            assert.equal(250, resumed.entry.topic_scroll)
+            rd:onLookupWord(word)
+            assert.equal(1, lookups)
+        end)
+        rd.showDict, rd.startSdcv = nil, nil
+        DictQuickLookup.temp_large_window_request = nil
+        Integration.state.searchAvailable, Integration.state.widget = nil, nil
+        assert(ok, err)
+    end)
+
     it("keeps the query footer for lookups and skips it for linked articles", function()
         local mono = lib:byTitle("Monokakido Search")
         rd:onHtmlDictionaryLinkTapped(mono.title, { uri = "entry://cheap" })
@@ -215,7 +252,9 @@ describe("integration", function()
             for _, launcher in ipairs(launchers) do checks[launcher.dict.id] = launcher.search end
             assert.equal(2, #launchers)
             assert.equal("apples", checks[hkoup.id].query)
-            assert.same({ mode = "starts", scope = 0, exactCase = false }, checks[mono.id].view)
+            assert.same({ mode = "equals", exactCase = false }, checks[mono.id].view)
+            assert.is_true(checks[mono.id].native)
+            assert.is_true(checks[hkoup.id].native)
             return { [hkoup.id] = false }
         end
         local ok, err = pcall(function()

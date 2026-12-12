@@ -62,12 +62,12 @@ function Search.launch(dict, input)
         local old = input.previous.view
         view = { tab = old.tab, mode = old.mode, scope = old.scope, exactCase = old.exactCase }
     elseif command.kind == "monokakido" then
-        -- Start a fresh lookup with the default landing-page controls.
-        view = { mode = "starts", scope = 0, exactCase = false }
+        -- Use the same match mode as the dictionary probe.
+        view = { mode = "equals", exactCase = false }
     end
     return {
         key = command.key, record = command.record,
-        search = { kind = command.kind, query = input.query, view = view },
+        search = { kind = command.kind, query = input.query, view = view, native = true },
     }
 end
 

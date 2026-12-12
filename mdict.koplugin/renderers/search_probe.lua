@@ -50,16 +50,18 @@ end
 local function plan_for(candidate)
     local dict, kind, record = candidate.dict, candidate.search.kind, candidate.record
     if dict.search_probe_plan then return dict.search_probe_plan end
-    local bootstrap
+    local launcher
     for path in record:gmatch([=[<script[^>]*%ssrc%s*=%s*["']([^"']+)["']]=]) do
         if (kind == "hkoup" and path == HK) or (kind == "monokakido" and (path == MK or path == MK_NESTED)) then
-            bootstrap = matching_build(dict, path)
+            launcher = path
             break
         end
     end
-    if not bootstrap then return end
-    local plan = { kind = kind, matcher = bootstrap.probe }
+    if not launcher then return end
+    local plan = { kind = kind }
     if kind == "monokakido" then
+        -- The launcher identifies the search format. The Equals probe runs
+        -- the separate matcher against the versioned index.
         local matcher = matching_build(dict, MK_MATCHER)
         if not matcher then return end
         plan.matcher = matcher.name
@@ -67,6 +69,9 @@ local function plan_for(candidate)
             local oald = matching_build(dict, MK_OXFORD)
             plan.oald = oald and oald.name
         end
+    else
+        local build = matching_build(dict, launcher)
+        plan.matcher = build and build.probe
     end
     if not plan.matcher then return end
     asset_version = asset_version + 1

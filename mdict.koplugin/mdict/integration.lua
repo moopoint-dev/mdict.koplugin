@@ -18,6 +18,7 @@ local Html = require("mdict/html")
 local Lookup = require("mdict/lookup")
 local clock = require("mdict/clock")
 local DictTabs = require("widgets/dicttabs")
+local SearchTabs = require("widgets/searchtabs")
 
 local Integration = {
     installed = false,
@@ -25,6 +26,7 @@ local Integration = {
     ifos_injected = false,
     input_search = {},
     article_link = {},
+    resizing = {},
 }
 
 local function find_upvalue(fn, name)
@@ -176,6 +178,7 @@ end
 
 --- The wrapped startSdcv.
 function Integration.startSdcv(orig, rd, word, dict_names, fuzzy_search)
+    if Integration.state.stopIdlePreview then Integration.state.stopIdlePreview() end
     local _ = require("gettext")
     local T = require("ffi/util").template
     local link = Integration.article_link[rd]
@@ -372,12 +375,20 @@ function Integration.install(state)
     local ReaderDictionary = require("apps/reader/modules/readerdictionary")
     local orig_lookup_word = ReaderDictionary.onLookupWord
     if orig_lookup_word then
-        ReaderDictionary.onLookupWord = function(rd, word, is_sane, boxes, highlight, link, ...)
+        ReaderDictionary.onLookupWord = function(rd, word, is_sane, boxes, highlight, link, close_callback, ...)
+            local resize = Integration.resizing[rd]
+            if resize and not resize.shown and resize.popup.word == word and close_callback then
+                resize.shown = true
+                rd.highlight = highlight
+                rd._lookup_start_time = nil
+                rd:showDict(word, resize.popup.results, boxes, resize.popup.selected_link, close_callback)
+                return true
+            end
             local available = Integration.state.searchAvailable
             if Integration.input_search[rd] or link or not (available and available()) then
-                return orig_lookup_word(rd, word, is_sane, boxes, highlight, link, ...)
+                return orig_lookup_word(rd, word, is_sane, boxes, highlight, link, close_callback, ...)
             end
-            return with_search(rd, {}, orig_lookup_word, rd, word, is_sane, boxes, highlight, link, ...)
+            return with_search(rd, {}, orig_lookup_word, rd, word, is_sane, boxes, highlight, link, close_callback, ...)
         end
     end
     local orig_show_lookup = ReaderDictionary.onShowDictionaryLookup
@@ -448,6 +459,26 @@ function Integration.installWidgetHooks()
     local orig_paint = DictQuickLookup.paintTo
     local orig_lookup_input = DictQuickLookup.onLookupInputWord
     local orig_add_query = DictQuickLookup.addQueryWordToResult
+    local orig_resize = DictQuickLookup.setTemporaryLargeWindowMode
+
+    if orig_resize then
+        DictQuickLookup.setTemporaryLargeWindowMode = function(dql, ...)
+            local result = DictTabs.result(dql)
+            local rd = dql.ui and dql.ui.dictionary
+            if not (rd and result and result.mdict and not dql.is_wiki) then return orig_resize(dql, ...) end
+
+            -- KOReader uses LookupWord to recreate the popup at the larger size.
+            -- Keep the current result set and the entry's view for that request.
+            local box = dql.mdict_widget and dql.mdict_widget.htmlbox_widget
+            local entry = box and { result = result, entry = box.entry }
+            local previous = Integration.resizing[rd]
+            Integration.resizing[rd] = { popup = dql, entry = entry }
+            local ok, resized = pcall(orig_resize, dql, ...)
+            Integration.resizing[rd] = previous
+            if not ok then error(resized, 0) end
+            return resized
+        end
+    end
 
     if orig_add_query then
         DictQuickLookup.addQueryWordToResult = function(dql, ...)
@@ -514,6 +545,7 @@ function Integration.installWidgetHooks()
 
     DictQuickLookup.update = function(dql)
         stop_sound()
+        SearchTabs.unmount(dql)
         local previous_tabs = DictTabs.prepare(dql)
         local r = DictTabs.result(dql)
         if (r and r.mdict and Integration.state.widget) or dql.mdict_widget or previous_tabs or dql.mdict_tab_bar then
@@ -530,6 +562,7 @@ function Integration.installWidgetHooks()
         end
         local a, b = orig_update(dql)
         DictTabs.mount(dql, previous_tabs)
+        SearchTabs.mount(dql, stop_sound)
         prefetch(dql)
         return a, b
     end
@@ -537,9 +570,17 @@ function Integration.installWidgetHooks()
     if orig_init then
         DictQuickLookup.init = function(dql, ...)
             stop_sound()
+            local rd = dql.ui and dql.ui.dictionary
+            local resize = rd and Integration.resizing[rd]
+            if resize and resize.shown and resize.popup.results == dql.results then
+                dql.mdict_selected_tabs = resize.popup.mdict_selected_tabs
+                dql.mdict_resize_entry = resize.entry
+            end
             dql.mdict_lookup_started, Integration.lookup_started = Integration.lookup_started, nil
             local a, b = orig_init(dql, ...)
+            dql.mdict_resize_entry = nil
             DictTabs.mount(dql)
+            SearchTabs.mount(dql, stop_sound)
             Integration.pending_message = nil
             prefetch(dql)
             return a, b
@@ -562,6 +603,7 @@ function Integration.installWidgetHooks()
 
     DictQuickLookup.onCloseWidget = function(dql, ...)
         stop_sound()
+        SearchTabs.unmount(dql)
         local drop = Integration.state.dropPrefetch
         if drop then pcall(drop, dql) end
         if orig_close then return orig_close(dql, ...) end

@@ -124,7 +124,8 @@ function Manager._idleCheck()
 end
 
 --- The renderer, created on first use; nil when entries should use MuPDF.
-function Manager.get(state)
+-- A failed idle preload leaves renderer startup to the next real lookup.
+function Manager.get(state, preloading)
     if Manager.renderer then
         local b = Manager.renderer.bridge
         -- (the Kindle's: stopped here when memory runs low)
@@ -147,6 +148,7 @@ function Manager.get(state)
         UIManager:nextTick(function() UIManager:close(msg) end)
     end
     if not bridge then
+        if preloading then return nil end
         Manager.failed = tostring(err)
         logger.info("MDict: WebView renderer unavailable:", Manager.failed)
         local Device = require("device")
@@ -528,11 +530,39 @@ function Manager.searchProbe(state, candidates, tick, lookup_other)
     if renderer then return probe() end
 end
 
+local function document_options(d, settings, linked, round, flat)
+    local user_font = settings.user_font
+    if not (user_font and user_font.file and user_font.scope) then user_font = nil end
+    return {
+        dict_id = d.id, cache_root = d.res_dir, stylesheets = linked,
+        round_sheets = round, flat_sheets = flat,
+        fonts = settings.fonts, user_font = user_font, user_css = d:userCss(),
+    }
+end
+
+--- Prepares the last launcher with cached assets only, outside the slots a lookup uses.
+function Manager.preloadPreview(state)
+    local Preload = require("renderers/preview_preload")
+    local d, hint = Preload.read(state.library)
+    if not d or require("mdict/integration").isDisabled(d) then return end
+    local renderer = Manager.get(state, true)
+    if not (renderer and renderer.bridge.preview_pause and renderer.bridge.browser_major == hint.browser_major)
+            or next(renderer.jobs) then return end
+    local doc = document_options(d, state.settings, hint.stylesheets, hint.round_sheets, hint.flat_sheets)
+    doc.search = "monokakido"
+    doc.css_families = doc.user_font and hint.css_families or nil
+    renderer:preloadPreview(doc, hint.html, function() return Preload.isCurrent(d, hint) end, function(job)
+        if job.ok and job.result then info_log("preloaded preview WebView for", d.title) end
+    end)
+end
+
 --- A WebScrollWidget for an MDict result in a DictQuickLookup, or nil to use MuPDF.
 -- opts (for laying out a result ahead): definition (the result's own, instead of the shown
 -- one's), avoid (renderer slot ids to leave alone), background (in a background job).
 function Manager.widget(state, dql, r, opts)
     local search = r.mdict.search
+    local resize = dql.mdict_resize_entry
+    local previous_entry = resize and resize.result == r and resize.entry
     if search and not Manager.searchAvailable(state) then return nil end
     if not opts then
         local ready = Manager.takePrefetched(dql, r)
@@ -552,8 +582,6 @@ function Manager.widget(state, dql, r, opts)
     local d = state.library:byId(r.mdict.id)
     if not d then return nil end
     local settings = state.settings or {}
-    local user_font = settings.user_font
-    if not (user_font and user_font.file and user_font.scope) then user_font = nil end
     local article_writing = Manager.dictSetting(settings, d.id, "writing", "auto")
     local writing = search and "horizontal" or article_writing
     local vertical_hint = writing == "vertical"
@@ -569,24 +597,16 @@ function Manager.widget(state, dql, r, opts)
     local linked, round_sheets, flat_sheets = Manager.documentSheets(renderer, d, stylesheets)
     local t0 = clock()
     t_html = t0 - t_html
+    local doc = document_options(d, settings, linked, round_sheets, flat_sheets)
+    doc.search = search and search.kind
+    doc.search_template = search and search.kind == "hkoup" and d.search_command
+        and (tostring(d.search_command) .. "\0" .. body) or nil
+    -- The HKOUP controller initializes against this article's own DOM.
+    doc.reload = not search and body:find("data-hkoup-script-book", 1, true) ~= nil
+    doc.css_families = doc.user_font and Manager.cssFamilies(d, stylesheets) or nil
     local widget, err = WebScrollWidget.create{
         renderer = renderer,
-        doc = {
-            dict_id = d.id,
-            search = search and search.kind,
-            search_template = search and search.kind == "hkoup" and d.search_command
-                and (tostring(d.search_command) .. "\0" .. body) or nil,
-            -- The HKOUP controller initializes against this article's own DOM.
-            reload = not search and body:find("data-hkoup-script-book", 1, true) ~= nil,
-            cache_root = d.res_dir,
-            stylesheets = linked,
-            round_sheets = round_sheets,
-            flat_sheets = flat_sheets,
-            fonts = settings.fonts,
-            user_font = user_font,
-            css_families = user_font and Manager.cssFamilies(d, stylesheets) or nil,
-            user_css = d:userCss(),
-        },
+        doc = doc,
         entry = {
             html = body,
             search = search,
@@ -600,6 +620,8 @@ function Manager.widget(state, dql, r, opts)
                     writing = article_writing }
             end or nil,
             anchor = r.mdict.anchor,
+            clicks = previous_entry and previous_entry.clicks,
+            topic_scroll = previous_entry and previous_entry.topic_scroll,
             zoom = ((dql.dict_font_size or 20) / 20) * (settings.zoom or 1) * (renderer.bridge.zoom or 1),
             eink = eink,
             writing = writing,
@@ -645,6 +667,11 @@ function Manager.widget(state, dql, r, opts)
             if Manager.timeouts >= Manager.MAX_TIMEOUTS then Manager.disable(err) end
         end
         return nil
+    end
+    if renderer.bridge.preview_pause and search and search.native and r.mdict.key == ":monokakido-search" then
+        widget.htmlbox_widget.on_preview_ready = function()
+            require("renderers/preview_preload").remember(d, body, doc, renderer.bridge.browser_major)
+        end
     end
     Manager.timeouts = 0
     return widget
@@ -746,7 +773,8 @@ function Manager.keep(state, dql, w, r)
     local shown = dql.results[dql.dict_index]
     if shown == r then return false end -- rebuilt at a new size
     if renderer.max_slots > 1 then
-        if not (renderer.bridge.android and box.mode == "search" and not box.sound) then return false end
+        local search = box.mode == "search" or box.mode == "search-pages"
+        if not (renderer.bridge.android and search and not box.sound) then return false end
         local recent = dql.mdict_recent or {}
         dql.mdict_recent = recent
         -- The result being opened is taken out of the list after this update.

@@ -9,9 +9,19 @@ function DictQuickLookup:new(o)
 end
 
 function DictQuickLookup:init()
-    self.dict_index = 1
+    local large_window = DictQuickLookup.temp_large_window_request
+    self.temp_large_window = large_window and large_window.is_large_window
+    self.dict_index = large_window and large_window.dict_index or 1
+    if large_window then large_window.dict_index = nil end
     self.definition_widget = {}
     self:_instantiateScrollWidget()
+end
+
+function DictQuickLookup:setTemporaryLargeWindowMode()
+    if self.temp_large_window then return false end
+    DictQuickLookup.temp_large_window_request = { dict_index = self.dict_index, is_large_window = true }
+    return self.ui.dictionary:onLookupWord(self.word, true, self.word_boxes, self.highlight, nil,
+        function() self:onCloseWidget() end)
 end
 
 function DictQuickLookup:onCloseWidget() self.closed = true end

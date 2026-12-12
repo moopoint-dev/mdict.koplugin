@@ -73,6 +73,17 @@ body.mdict-search #mdict-zoom .mk-dynamic-mode-menu { top: 0; }
 body.mdict-search #mdict-zoom .mk-dynamic-mode-menu > button {
   min-height: 2.2rem; padding-top: .25rem; padding-bottom: .25rem;
 }
+body.mdict-native-search #mdict-zoom .hkoup-search[data-hkoup-search-command] > nav,
+body.mdict-native-search #mdict-zoom .mk-dynamic-panel > .mk-search-tablist,
+body.mdict-native-search #mdict-zoom .mk-dynamic-panel > .mk-dynamic-mode,
+body.mdict-native-search #mdict-zoom .mk-dynamic-pattern-case,
+body.mdict-native-search #mdict-zoom .mk-dynamic-host > .gd-dict-name,
+body.mdict-native-search #mdict-zoom [data-mdict-result-count] { display: none !important; }
+body.mdict-native-search #mdict-zoom .hkoup-search[data-hkoup-search-command],
+body.mdict-native-search #mdict-zoom .mk-dynamic-panel { display: block; margin-block: 0; }
+body.mdict-native-search #mdict-zoom .hkoup-search[data-hkoup-search-command] > .hkoup-script-controls {
+  position: absolute; inset: .4rem .45rem auto auto; z-index: 20; margin: 0;
+}
 body.mdict-search #mdict-zoom .hkoup-word-index,
 body.mdict-topic #mdict-zoom .hkoup-word-index { grid-template-columns: minmax(0, 1fr) auto; }
 body.mdict-search #mdict-zoom .hkoup-word-letters,
@@ -109,6 +120,12 @@ body.mdict-eink #mdict-zoom [data-mdict-ink="clear"] { background-color: transpa
 body.mdict-eink #mdict-zoom [data-mdict-ink="light"] { background-color: #fff !important; }
 body.mdict-eink #mdict-zoom [data-mdict-ink="paper"] { background-color: #fff !important; --mdict-ink: #000; }
 body.mdict-eink #mdict-zoom [data-mdict-ink="dark"] { background-color: #000 !important; --mdict-ink: #fff; }
+body.mdict-eink #mdict-zoom .hkoup-script-floating[data-hkoup-overlap]:not([data-hkoup-emphasis]) {
+  background-color: transparent !important;
+}
+body.mdict-eink #mdict-zoom .hkoup-script-floating[data-hkoup-overlap]:not([data-hkoup-emphasis]) > [aria-pressed="true"] {
+  background-color: rgba(0, 0, 0, .12) !important;
+}
 /* a viewer a script opened over the page (see pager.js) hides the page */
 body.mdict-eink #mdict-zoom [data-mdict-overlay] { background-color: #fff !important; --mdict-ink: #000; }
 

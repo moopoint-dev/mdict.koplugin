@@ -80,13 +80,10 @@ public final class HtmlRenderer {
     // after this at the latest. On e-readers a frame can take a third of a second, and
     // a few seconds after a large picture viewer closes.
     private static final int CAPTURE_WAIT_MS = 3000;
-    // On e-readers a WebView's captures wait longer the older it is, however little it is
-    // used: in one test the median wait was 25 ms in its first 10 s, 250 ms at 30 to 60 s
-    // and 1 s after 150 s, while drawing stayed at 10 ms. A new WebView in the same process
-    // is fast again, and loading a document into one costs only 20 to 40 ms more. So a slot
-    // gets a new WebView with its next document once a capture waited longer than this, or
-    // once its WebView is older than RENEW_AGE_MS (the Lua side then reloads a document it
-    // would otherwise keep).
+    // On e-readers capture waits grow while a WebView is left running. In one test the
+    // median wait went from 25 ms in the first 10 s to 250 ms at 30 to 60 s. Drawing stayed
+    // at 10 ms. A slot gets a fresh WebView with its next document after a slow capture or
+    // RENEW_AGE_MS of unpaused time.
     private static final int SLOW_CAPTURE_MS = 1500;
     private static final long RENEW_AGE_MS = 30 * 1000;
 
@@ -139,10 +136,13 @@ public final class HtmlRenderer {
         volatile ProbeFiles probeFiles;
         final ConcurrentHashMap<Integer, String> args = new ConcurrentHashMap<Integer, String>();
         volatile boolean renew; // the next document gets a new WebView
-        long born; // when the WebView was made (uptime, UI thread only)
+        long born; // creation uptime, adjusted on resume to exclude pauses (UI thread only)
+        long pausedAt = -1; // preview pause uptime, or -1 while running (UI thread only)
         int loading; // serial of the document whose load event is expected (UI thread only)
 
         Slot(int id) { this.id = id; }
+
+        long ageAt(long uptime) { return (pausedAt < 0 ? uptime : pausedAt) - born; }
     }
 
     public HtmlRenderer(Activity activity) {
@@ -170,8 +170,8 @@ public final class HtmlRenderer {
         return browserVersion;
     }
 
-    /** 2: playAudio/stopAudio. 3: audioState. */
-    public static int version() { return 3; }
+    /** 2: playAudio/stopAudio. 3: audioState. 4: setPreviewPaused. 5: pause the renewal clock. */
+    public static int version() { return 5; }
 
     // ---- events -------------------------------------------------------------
 
@@ -244,6 +244,26 @@ public final class HtmlRenderer {
         });
     }
 
+    /** Stops the frame clock of a retained preview without discarding its document. */
+    public void setPreviewPaused(final int slot, final boolean paused) {
+        ui.post(new Runnable() {
+            @Override public void run() {
+                Slot s = slots.get(slot);
+                if (s == null || s.view == null) return;
+                // Chromium throttles frame delivery after repeated invalidations
+                // that the host window never draws (these views have zero alpha).
+                if (paused && s.pausedAt < 0) {
+                    s.pausedAt = SystemClock.uptimeMillis();
+                    s.view.onPause();
+                } else if (!paused && s.pausedAt >= 0) {
+                    s.born += SystemClock.uptimeMillis() - s.pausedAt;
+                    s.pausedAt = -1;
+                    s.view.onResume();
+                }
+            }
+        });
+    }
+
     private static void layout(View v, int width, int height) {
         v.measure(View.MeasureSpec.makeMeasureSpec(width, View.MeasureSpec.EXACTLY),
                 View.MeasureSpec.makeMeasureSpec(height, View.MeasureSpec.EXACTLY));
@@ -278,6 +298,7 @@ public final class HtmlRenderer {
     @SuppressLint({"SetJavaScriptEnabled", "AddJavascriptInterface"})
     private WebView createView(final Slot s) {
         s.born = SystemClock.uptimeMillis();
+        s.pausedAt = -1;
         WebView v = new WebView(activity);
         v.setAlpha(0f);
         v.setBackgroundColor(Color.WHITE);
@@ -319,7 +340,7 @@ public final class HtmlRenderer {
                 Slot s = slots.get(slot);
                 if (s == null) { emitError(slot, new IllegalStateException("no such slot")); return; }
                 try {
-                    if (s.renew || SystemClock.uptimeMillis() - s.born > RENEW_AGE_MS) replaceView(s);
+                    if (s.renew || s.ageAt(SystemClock.uptimeMillis()) > RENEW_AGE_MS) replaceView(s);
                     s.host = URI.create(base).getHost();
                     s.cacheRoot = new File(root);
                     Map<String, File> map = new HashMap<String, File>();
@@ -415,9 +436,10 @@ public final class HtmlRenderer {
                         if (!s.renew && t - start > SLOW_CAPTURE_MS) {
                             s.renew = true;
                             Log.i(TAG, "slot " + slot + ": capture waited " + (t - start) + " ms: new WebView with the next document");
-                        } else if (!s.renew && t - s.born > RENEW_AGE_MS) {
+                        } else if (!s.renew && s.ageAt(t) > RENEW_AGE_MS) {
                             s.renew = true;
-                            Log.i(TAG, "slot " + slot + ": WebView " + (t - s.born) / 1000 + " s old: new WebView with the next document");
+                            Log.i(TAG, "slot " + slot + ": WebView ran for " + s.ageAt(t) / 1000
+                                    + " s: new WebView with the next document");
                         }
                         emitCaptured(slot, id, ok, t - start, done - t, via, s.renew,
                                 ", queued " + queued + " ms, vsync " + vsync[0] + " ms");
@@ -617,7 +639,7 @@ public final class HtmlRenderer {
                 @Override public void run() {
                     if (slots.get(s.id) != s || s.loading != serial) return;
                     s.loading = 0;
-                    long renewIn = Math.max(0, RENEW_AGE_MS - (SystemClock.uptimeMillis() - s.born));
+                    long renewIn = Math.max(0, RENEW_AGE_MS - s.ageAt(SystemClock.uptimeMillis()));
                     emit("{\"ev\":\"loaded\",\"slot\":" + s.id + ",\"renewIn\":" + renewIn + "}");
                 }
             });

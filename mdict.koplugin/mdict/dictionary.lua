@@ -85,27 +85,29 @@ function Dictionary:open()
     self.styles = Html.parseStyleSheet(mdx.header.StyleSheet)
     self.files = { { reader = mdx, path = self.path, kind = "mdx" } }
     for i, p in ipairs(self.mdd_paths) do
-        local r = Reader.open(p)
-        if r then
-            self.files[#self.files + 1] = { reader = r, path = p, kind = "mdd" .. i }
-        end
+        -- A text lookup needs only the MDX. Open each resource archive when
+        -- its index is first needed, even if the dictionary matched a word.
+        self.files[i + 1] = { path = p, kind = "mdd" .. i }
     end
     self:_checkResources()
     return true
 end
 
---- Extracted resources (and what is made from them, such as rewritten stylesheets) hold only
--- for the .mdd files they came from: when those changed (a new export copied over the old),
--- the extracted copies are dropped and taken again from the new files. The .mdd files' names,
--- sizes and mtimes are kept in the index folder, which pruning extracted files does not touch.
--- Without a stamp yet (a first session, or after Rebuild indexes) the copies are kept.
-function Dictionary:_checkResources()
+--- Identity of the archives that supplied this dictionary's extracted resources.
+function Dictionary:resourceStamp()
     local parts = {}
     for _, p in ipairs(self.mdd_paths) do
         local size, mtime = fs.stat(p)
         parts[#parts + 1] = string.format("%s %s %s", fs.basename(p), tostring(size), tostring(mtime))
     end
-    local stamp = table.concat(parts, "\n") .. "\n"
+    return table.concat(parts, "\n") .. "\n"
+end
+
+--- Drop extracted resources and rewritten stylesheets when the .mdd files change.
+-- The stamp is kept in the index folder so pruning extracted files does not touch it.
+-- Without a stamp (a first session, or after Rebuild indexes) the copies are kept.
+function Dictionary:_checkResources()
+    local stamp = self:resourceStamp()
     local path = string.format("%s/%s.res.stamp", self.idx_dir, self.id)
     local old = fs.readAll(path)
     if old == stamp then return end
@@ -123,7 +125,7 @@ function Dictionary:close()
     if not self.files then return end
     for _, f in ipairs(self.files) do
         if f.index then f.index:close() end
-        f.reader:close()
+        if f.reader then f.reader:close() end
     end
     self.files, self.mdx = nil, nil
 end
@@ -153,7 +155,11 @@ end
 
 function Dictionary:_openIndex(f)
     if f.index then return f.index end
-    local reader, spec = f.reader, spec_of(f.reader)
+    -- A failed open stays unavailable until the dictionary is reopened.
+    if f.reader == nil then f.reader = Reader.open(f.path) or false end
+    local reader = f.reader
+    if not reader then return nil end
+    local spec = spec_of(reader)
     local size, mtime = fs.stat(f.path)
     local sidecar, verdict_path = self:_paths(f)
     f.size, f.mtime = size, mtime

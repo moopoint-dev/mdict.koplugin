@@ -471,6 +471,65 @@ describe("DevTools bridge", function()
         assert(ok, err)
     end)
 
+    real("dismisses HKOUP help on the first outside tap", function()
+        local work = helper.tmpdir("cdp-hkoup-help")
+        local cdp = assert(Cdp.spawn({ exe = chromium,
+            args = { "--headless=new", "--no-sandbox", "--remote-debugging-pipe",
+                "--user-data-dir=" .. work .. "/profile", "about:blank" },
+            env = { "HOME=" .. work, "PATH=/usr/bin:/bin" } }))
+        local ok, err = xpcall(function()
+            local bridge = assert(Bridge.new({ cdp = cdp, dpr = 1, decode = Png.decodeInto }))
+            local wr = WebRenderer.new({ bridge = bridge })
+            local slot = assert(wr:document({ dict_id = "hkoup-help", cache_root = work }, 400, 200))
+            local entry = assert(wr:setEntry(slot, { html = [[
+                <p><a href="entry://Help" data-hkoup-tooltip>BrE</a></p>
+                <script>
+                    let bubble;
+                    document.addEventListener('click', event => {
+                        const trigger = event.target.closest('[data-hkoup-tooltip]');
+                        if (trigger) {
+                            bubble = document.createElement('div');
+                            bubble.className = 'hkoup-help-tooltip';
+                            bubble.style.cssText = 'position:fixed;top:40px;left:16px';
+                            bubble.innerHTML = '<p>British English</p><a href="entry://Help">See more</a>';
+                            trigger.parentElement.append(bubble);
+                            event.preventDefault();
+                        } else if (bubble && !bubble.contains(event.target)) {
+                            bubble.remove();
+                        }
+                    }, true);
+                </script>
+            ]] .. ("<p>Dictionary article</p>"):rep(30) }))
+            assert(entry.pages > 1)
+            for _, near_link in ipairs({ false, true }) do
+                local trigger = assert(wr:links(slot))[1]
+                assert.equal("BrE", trigger.text)
+                local opened = assert(wr:tap(slot, trigger.x0 + 2, trigger.y0 + 2, true))
+                assert.is_true(opened.handled)
+                assert.is_true(opened.helpOpen)
+                assert.equal(0, assert(wr:showPage(slot, 0)).page)
+                local more = assert(wr:links(slot))[1]
+                assert.equal("See more", more.text)
+                assert.is_false(assert(wr:tap(slot, more.x0 + 2, more.y0 + 2)).handled)
+                assert.is_false(assert(wr:tap(slot, more.x0 + 2, more.y0 + 2, true)).handled)
+                local x = near_link and more.x0 + 2 or 345
+                local y = near_link and more.y1 + 8 or 66
+                local dismissed = assert(wr:tap(slot, x, y, near_link))
+                assert.is_true(dismissed.handled)
+                assert.equal(0, dismissed.page)
+                assert.equal(entry.pages, dismissed.pages)
+                assert.equal("BrE", assert(wr:links(slot))[1].text)
+            end
+            local trigger = assert(wr:links(slot))[1]
+            assert.is_true(assert(wr:tap(slot, trigger.x0 + 2, trigger.y0 + 2, true)).helpOpen)
+            assert.equal(1, assert(wr:showPage(slot, 1)).page)
+            assert.same({}, assert(wr:links(slot)))
+            wr:close()
+        end, debug.traceback)
+        cdp:close()
+        assert(ok, err)
+    end)
+
     real("switches the visible Chinese script of late HKOUP inline articles", function()
         local work = helper.tmpdir("cdp-hkoup-inline")
         local fs = require("mdict/fs")
@@ -493,30 +552,55 @@ describe("DevTools bridge", function()
             end
             evaluate([[localStorage.setItem("hkoup:chinese-script:test", "tc")]])
             local launcher = [[
+                <style>
+                    .hkoup-script-controls { width:max-content; margin-left:auto; background:white }
+                    .hkoup-script-controls > button { width:2rem; height:2rem }
+                    .hkoup-script-floating[data-hkoup-overlap] { background:transparent }
+                </style>
                 <section class="hkoup-search" data-hkoup-search-command data-hkoup-script-book="test" data-hkoup-ready>
                   <form><input type="search"></form>
-                  <nav><button value="word" aria-selected="true"><span class="hkoup-search-tab-count">1</span></button></nav>
-                  <div class="hkoup-word-sections"><ul class="hkoup-word-list"><li><a href="entry://old">old</a></li></ul></div>
+                  <nav>
+                    <button value="word" aria-selected="true" aria-label="Word, 1 result">Word<span class="hkoup-search-tab-count">1</span></button>
+                    <button value="pv" aria-selected="false" aria-label="Phrasal Verb, 0 results">Phrasal Verb<span class="hkoup-search-tab-count">0</span></button>
+                    <button value="x" aria-selected="false" aria-label="Example, 2 results">Example<span class="hkoup-search-tab-count">2</span></button>
+                  </nav>
+                  <div data-hkoup-index="word"><div class="hkoup-word-sections">
+                    <ul class="hkoup-word-list"><li><a href="entry://old">old</a></li></ul>
+                  </div></div>
+                  <div data-hkoup-index="pv" hidden></div>
+                  <div data-hkoup-index="x" hidden><div class="hkoup-word-sections">
+                    <ul class="hkoup-word-list"><li><a href="entry://old#one">First passage</a></li>
+                    <li><a href="entry://old#two">Second passage</a></li></ul>
+                  </div></div>
                 </section>
                 <script>
                     document.querySelector("form").addEventListener("submit", function (event) {
                         event.preventDefault();
                         document.querySelector(".hkoup-word-list a").href = "entry://" + this.firstChild.value;
                     });
+                    var buttons = document.querySelectorAll(".hkoup-search nav > button");
+                    buttons.forEach(function (button) {
+                        button.addEventListener("click", function () {
+                            buttons.forEach(function (tab) {
+                                tab.setAttribute("aria-selected", String(tab === button));
+                                document.querySelector('[data-hkoup-index="' + tab.value + '"]').hidden = tab !== button;
+                            });
+                        });
+                    });
                 </script>
                 <script src="hkoup-script-control.js"></script>]]
-            local function render(query)
-                assert(wr:setEntry(slot, { html = launcher, search = { kind = "hkoup", query = query },
+            local function render(query, native)
+                return assert(wr:setEntry(slot, { html = launcher, search = { kind = "hkoup", query = query, native = native },
                     inline_article = function(href)
                         assert.equal("entry://" .. query, href)
                         local article = [[<div data-hkoup-script-book="test" data-hkoup-entry="1" data-hkoup-example-query="old">
-                          <div data-hkoup-script-source="sc"><p>具体年龄</p>%s</div>
-                          <div data-hkoup-script-source="tc" hidden><p>具體年齡</p>%s</div>
+                          <div data-hkoup-script-source="sc"><p style="margin:0;min-height:3rem">具体年龄</p>%s</div>
+                          <div data-hkoup-script-source="tc" hidden><p style="margin:0;min-height:3rem">具體年齡</p>%s</div>
                           <div data-hkoup-script-book="test"><span data-hkoup-script-source="sc">One script</span></div>
                           <a href="entry://age#sc" data-hkoup-fragment-sc="sc" data-hkoup-fragment-tc="tc">Example</a>
                         </div>
                         <script src="hkoup-script-control.js"></script>]]
-                        local examples = ("<p>An example</p>"):rep(40)
+                        local examples = ('<p style="margin:0;line-height:2rem;text-align:right">An example</p>'):rep(40)
                         return { html = article:format(examples, examples) }
                     end }))
             end
@@ -569,6 +653,35 @@ describe("DevTools bridge", function()
                 var pane = document.getElementById("mdict-inline-article");
                 return [pane.classList.contains("mdict-inline-vertical"), pane.firstElementChild.style.height];
             })()]]))
+
+            local native = render("old", true)
+            assert.equal("search-pages", native.mode)
+            assert(native.pages > 1)
+            assert.equal("none", evaluate([[getComputedStyle(document.querySelector('.hkoup-search > nav')).display]]))
+            assert.same({
+                { id = "word", label = "Word", count = 1, selected = true },
+                { id = "x", label = "Example", count = 2, selected = false },
+            }, native.searchControls.tabs)
+            assert.is_false(assert(wr:selectSearch(slot, { tab = "pv" })).handled)
+            local function switchPlacement()
+                return evaluate([[(function () {
+                    var control = document.querySelector('.hkoup-search > .hkoup-script-controls');
+                    var pane = document.getElementById("mdict-inline-article");
+                    var style = getComputedStyle(control);
+                    return [style.position, pane.getBoundingClientRect().top < control.getBoundingClientRect().bottom,
+                        style.backgroundColor];
+                })()]])
+            end
+            assert.same({ "absolute", true, "rgb(255, 255, 255)" }, switchPlacement())
+            assert(wr:showPage(slot, 1))
+            assert.same({ "absolute", true, "rgba(0, 0, 0, 0)" }, switchPlacement())
+            tapScript("tc")
+            assert.equal("具體年齡", inlineState()[1])
+            local examples = assert(wr:selectSearch(slot, { tab = "x" }))
+            assert.is_true(examples.searchControls.tabs[2].selected)
+            assert.equal(1, examples.pages)
+            assert.is_false(evaluate([[!!document.getElementById("mdict-inline-article")]]))
+            assert.equal("entry://old#two", assert(wr:links(slot))[2].uri)
             wr:close()
         end, debug.traceback)
         cdp:close()
@@ -664,19 +777,44 @@ describe("DevTools bridge", function()
             ids[#ids + 1] = id
             rows[#rows + 1] = { "word " .. id, "example", "Example " .. id }
         end
+        local modes = { "equals", "starts", "ends" }
+        local function postings(name)
+            write(work .. "/monokakido-search/" .. name .. ".js",
+                "window.loadedPostings = (window.loadedPostings || 0) + 1; monokakidoSearch.put([]);")
+        end
+        local ranges = {}
+        for i = 1, 6 do
+            local name = "postings-" .. i
+            ranges[i] = { tostring(i), tostring(i), name }
+            postings(name)
+        end
+        postings("publisher-postings")
+        local publisher = { modes = { "ends" }, ranges = { ranges[1], { "a", "z", "publisher-postings" } } }
+        local total_postings = #ranges + 1
         asset("manifest", { version = 1, stem = "TEST.J", settingsStem = "ALIAS.J", title = "Test", language = "en",
-            rowSize = #rows, tabs = { { "Word", { "equals" } }, { "Example", { "equals" } } } })
+            rowSize = #rows, tabs = { { "Word", modes, ranges }, { "Example", modes, ranges, false, "source", publisher } } })
         asset("rows-0", rows)
-        asset("style", ".mk-dynamic-list { overflow-y: auto; } .mk-dynamic-list li { height: 30px; }")
-        write(work .. "/monokakido-search/matcher.js", ([[monokakidoSearch.put({ search: function (tab) {
-            return { primary: tab[0] === "Example" ? %s : [], anagrams: [] };
+        asset("style", ".mk-dynamic-list { overflow-y: auto; max-height: var(--mk-dynamic-list-height, 260px); }"
+            .. " .mk-dynamic-list li { height: 30px; }")
+        write(work .. "/monokakido-search/matcher.js", ([[monokakidoSearch.put({ search: async function (tab, query, mode, load) {
+            if (mode === "equals") {
+                window.equalsCalls = (window.equalsCalls || 0) + 1;
+                await load(tab[2][0][2]);
+            }
+            if (mode === "ends") await Promise.all((tab[5] || { ranges: tab[2] }).ranges.map(function (range) {
+                return load(range[2]);
+            }));
+            var single = tab[0] === "Word" ? [1] : [0];
+            var primary = mode === "ends" ? [] : mode === "starts" || query === "preview" ? single :
+                tab[0] === "Example" ? %s : [];
+            return { primary: primary, anagrams: [] };
         } });]]):format(json.encode(ids)))
         local cdp = assert(Cdp.spawn({ exe = chromium,
             args = { "--headless", "--no-sandbox", "--remote-debugging-pipe",
                 "--user-data-dir=" .. work .. "/profile", "about:blank" },
             env = { "HOME=" .. work, "PATH=/usr/bin:/bin" } }))
         local ok, err = xpcall(function()
-            local bridge = assert(Bridge.new({ cdp = cdp, dpr = 1, decode = Png.decodeInto, max_slots = 1 }))
+            local bridge = assert(Bridge.new({ cdp = cdp, dpr = 1, decode = Png.decodeInto, max_slots = 2 }))
             local wr = WebRenderer.new({ bridge = bridge, max_slots = 1 })
             local doc = { dict_id = "monokakido-test", cache_root = work, search = "monokakido" }
             local entry = { html = '<div data-mk-dynamic-command="TEST.J"></div>'
@@ -709,6 +847,114 @@ describe("DevTools bridge", function()
             slot = assert(wr:document(doc, 650, 320))
             assert(wr:setEntry(slot, entry))
             assert.same(before, position())
+
+            doc.dict_id = "monokakido-native-test"
+            slot = assert(wr:document(doc, 650, 320))
+            -- Request the same opportunistic work that an Android render schedules.
+            bridge.android = { jni = { attach = function() end } }
+            wr.schedule = function() error("the renderer should only warm after the widget paints") end
+            entry.search.native = true
+            entry.search.view = { mode = "equals", scope = 0 }
+            local native = assert(wr:setEntry(slot, entry))
+            assert.equal("search-pages", native.mode)
+            assert.equal("equals", native.searchView.mode)
+            assert.equal(1, native.searchView.scope)
+            local equals_tabs = { { id = 1, label = "Example", count = 120, selected = true } }
+            assert.same(equals_tabs, native.searchControls.tabs)
+            assert(native.pages > 1)
+            local function loaded_postings(lookup_slot)
+                local value = assert(cdp:call("Runtime.evaluate", { returnByValue = true, expression = "window.loadedPostings" },
+                    bridge.slots[(lookup_slot or slot).id].session, 4))
+                return value.result.value
+            end
+            assert.is_true(native.warmEnds)
+            assert.equal(1, loaded_postings())
+            local unscrolled = position()
+            assert.is_true(assert(wr:op(slot.id, "warmEnds")).more)
+            assert.equal(4, loaded_postings())
+            assert.is_false(assert(wr:op(slot.id, "warmEnds")).more)
+            assert.equal(total_postings, loaded_postings())
+            assert.same(unscrolled, position())
+            local further = assert(wr:showPage(slot, native.pages - 1))
+            assert(further.pages > native.pages,
+                json.encode({ native = native.searchView, further = further, position = position() }))
+            assert(position()[1] > 0)
+            local later = assert(wr:showPage(slot, further.pages - 1))
+            entry.search.view = native.searchView
+            entry.search.view.page, entry.search.view.rows = later.page, slot.search_rows
+            other = assert(wr:document({ dict_id = "other", cache_root = work }, 650, 320))
+            assert(wr:setEntry(other, { html = "<p>A result from another dictionary</p>" }))
+            slot = assert(wr:document(doc, 650, 320))
+            local restored = assert(wr:setEntry(slot, entry))
+            assert.equal(later.page, restored.anchorPage)
+            local starts = assert(wr:selectSearch(slot, { mode = "starts", prepareFirstPage = true }))
+            assert.equal("starts", starts.searchView.mode)
+            assert.same({
+                { id = 0, label = "Word", count = 1, selected = false },
+                { id = 1, label = "Example", count = 1, selected = true },
+            }, starts.searchControls.tabs)
+            assert.equal(1, starts.pages)
+            assert.is_true(starts.pageReady)
+            assert.equal(0, slot.page)
+            assert.equal("entry://word%200#example", assert(wr:links(slot))[1].uri)
+            local word = assert(wr:selectSearch(slot, { tab = 0, prepareFirstPage = true }))
+            assert.equal(0, word.searchView.scope)
+            assert.is_true(word.pageReady)
+            local equals = assert(wr:selectSearch(slot, { mode = "equals", prepareFirstPage = true }))
+            assert.equal("equals", equals.searchView.mode)
+            assert.equal(0, equals.page)
+            assert.same(equals_tabs, equals.searchControls.tabs)
+            assert.is_false(equals.pageReady)
+            assert.equal(1, loaded_postings())
+            assert.is_true(assert(wr:op(slot.id, "warmEnds")).more)
+            assert.is_false(assert(wr:op(slot.id, "warmEnds")).more)
+            assert.equal(total_postings, loaded_postings())
+            local empty = assert(wr:selectSearch(slot, { mode = "ends" }))
+            assert.equal("ends", empty.searchView.mode)
+            assert.equal(total_postings, loaded_postings())
+            assert.same({}, empty.searchControls.tabs)
+            assert.equal(3, #empty.searchControls.modes)
+            assert.same(starts.searchControls.tabs, assert(wr:selectSearch(slot, { mode = "starts" })).searchControls.tabs)
+            entry.search.query = "another word"
+            entry.search.view = { mode = "equals", scope = 1 }
+            assert.is_false(assert(wr:setEntry(slot, entry)).warmEnds)
+            assert.equal(total_postings, loaded_postings())
+
+            entry.search.query = "preview"
+            local source = assert(wr:setEntry(slot, entry))
+            assert.is_true(source.hasPreviewMatches)
+            assert.is_nil(assert(wr:op(slot.id, "previewMatches", { query = "another word" })).matches)
+            local snapshot = assert(wr:op(slot.id, "previewMatches", { query = "preview" })).matches
+            assert.truthy(snapshot)
+            wr.schedule = function() end
+            local preview_job = wr:startJob(function()
+                local preview = assert(wr:document(doc, 650, 320, nil, true))
+                local function equals_calls()
+                    local value = assert(cdp:call("Runtime.evaluate", {
+                        returnByValue = true, expression = "window.equalsCalls",
+                    }, bridge.slots[preview.id].session, 4))
+                    return value.result.value
+                end
+                -- A preview document may already have loaded the runtime before a snapshot is available.
+                assert(wr:setEntry(preview, entry, 1))
+                assert.equal(2, equals_calls())
+                local first = assert(wr:setEntry(preview, entry, 1, snapshot))
+                assert.same(source.searchControls.tabs, first.searchControls.tabs)
+                assert.is_true(first.pageReady)
+                assert.equal("entry://word%200#example", assert(wr:links(preview))[1].uri)
+                assert.equal(2, equals_calls())
+                local next_tab = assert(wr:selectSearch(preview, { tab = 0, prepareFirstPage = true, previewTab = 0 }))
+                assert.equal(0, next_tab.searchView.scope)
+                assert.equal("entry://word%201#example", assert(wr:links(preview))[1].uri)
+                assert.equal(2, equals_calls())
+                entry.search.query = "another word"
+                local fresh = assert(wr:setEntry(preview, entry, 1, snapshot))
+                assert.same(equals_tabs, fresh.searchControls.tabs)
+                assert.equal(1, loaded_postings(preview))
+                assert.equal(4, equals_calls())
+            end)
+            wr:finishJob(preview_job)
+            assert(preview_job.ok, preview_job.err)
             wr:close()
         end, debug.traceback)
         cdp:close()
@@ -815,14 +1061,20 @@ describe("DevTools bridge", function()
         end
         local topic_entry = { html = topic:format(table.concat(sections), table.concat(rail)), article_link = true }
         assert(wr:setEntry(slot, topic_entry))
-        local function tap_letter(letter)
+        local function tap_letter(letter, fast)
             local point = evaluate(([[
                 (function () {
                     var r = document.querySelector('[data-hkoup-letter="topic-%s"]').getBoundingClientRect();
                     return [(r.left + r.width / 2) * devicePixelRatio, (r.top + r.height / 2) * devicePixelRatio];
                 })()
             ]]):format(letter))
-            assert.is_true(assert(wr:tap(slot, point[1], point[2], true)).handled)
+            local tapped
+            if fast then
+                tapped = assert(wr:op(slot.id, "tap", { x = point[1], y = point[2] }, 0.8))
+            else
+                tapped = assert(wr:tap(slot, point[1], point[2], true))
+            end
+            assert.is_true(tapped.handled)
             local distance = evaluate(([[
                 document.querySelector('#topic-%s').getBoundingClientRect().top -
                 document.querySelector('.hkoup-word-sections').getBoundingClientRect().top
@@ -832,6 +1084,18 @@ describe("DevTools bridge", function()
         tap_letter("T")
         tap_letter("G")
         tap_letter("A")
+
+        -- Offscreen WebViews can pause animation frames. Topic navigation can
+        -- update the visible list and the rail in the input handler itself.
+        evaluate([[
+            window.topicFrame = requestAnimationFrame;
+            window.requestAnimationFrame = function () { return 0; };
+        ]])
+        local scrolled = assert(wr:op(slot.id, "scrollPane", { direction = 1 }, 0.8))
+        assert.is_true(scrolled.handled)
+        assert(scrolled.topicScroll > 0)
+        tap_letter("G", true)
+        evaluate("window.requestAnimationFrame = window.topicFrame; delete window.topicFrame;")
 
         -- a second slot gets a page of its own
         local other = assert(wr:document({ dict_id = "d2", cache_root = root, stylesheets = {} }, 600, 400, { [slot.id] = true }))

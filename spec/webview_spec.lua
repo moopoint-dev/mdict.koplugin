@@ -23,7 +23,7 @@ local function fake_bridge()
         elseif op == "setEntry" then
             b.entry_args = args
             push({ ev = "done", slot = slot, id = 999, r = { stale = true } })
-            push({ ev = "need", slot = slot, rid = 5, path = "img/a.png" })
+            push({ ev = "need", slot = slot, rid = 5, path = b.entry_resource or "img/a.png" })
             b.pending = { slot = slot, id = id, html = a.html }
         elseif op == "showPage" then
             push({ ev = "done", slot = slot, id = id, r = { page = a.page } })
@@ -40,7 +40,7 @@ local function fake_bridge()
     end
     function b.capture(_, slot, id, ptr)
         ptr[0] = 42
-        push({ ev = "captured", slot = slot, id = id, ok = true, renew = b.renew })
+        push({ ev = "captured", slot = slot, id = id, ok = true, renew = b.renew, wait = b.capture_wait })
     end
     function b.poll()
         b.polls = b.polls + 1
@@ -91,6 +91,58 @@ describe("search probe reuse", function()
         assert.is_nil(probe("unknown"))
         assert.is_nil(probe("unknown"))
         assert.equal(4, probe_count)
+    end)
+
+    it("filters Equals misses with a revised Monokakido launcher and a known matcher", function()
+        local fs = require("mdict/fs")
+        local root = require("spec.helper").tmpdir("revised-search-launcher")
+        local Lookup = require("mdict/lookup")
+        local Probe = require("renderers/search_probe")
+        local path = "monokakido-search/matcher.js"
+        local builds = require("renderers/kindle-search/manifest")[path].builds
+        local _, known = next(builds)
+        local matcher = "/* Known matcher fixture */"
+        local hash = require("mdict/zlib").crc32(0, matcher)
+        assert(fs.writeAtomic(root .. "/matcher.js", matcher))
+        assert(fs.writeAtomic(root .. "/launcher.js", "/* Revised launcher fixture */"))
+
+        local function dictionary(id, launcher, matcher_file)
+            return {
+                id = id, title = id,
+                lookup = function(_, key)
+                    if key ~= ":monokakido-search" then return {} end
+                    return { { key = key, record = '<div data-mk-dynamic-command></div><script src="'
+                        .. launcher .. '"></script>' } }
+                end,
+                resource = function(_, name)
+                    if name == path then return matcher_file end
+                    if name == launcher then return root .. "/launcher.js" end
+                end,
+            }
+        end
+        local miss = dictionary("miss", "monokakido-search.js", root .. "/matcher.js")
+        local hit = dictionary("hit", "monokakido-search/search.js", root .. "/matcher.js")
+        local unknown = dictionary("unknown", "monokakido-search.js", root .. "/launcher.js")
+        local renderer = { probeSearch = function(_, _, _, books)
+            assert.equal(2, #books)
+            assert.equal(known.name, books[1].matcher)
+            assert.equal(known.name, books[2].matcher)
+            return { ["1"] = false, ["2"] = true }
+        end }
+
+        local previous = builds[hash]
+        builds[hash] = { name = known.name, size = #matcher }
+        local ok, err = pcall(function()
+            local results = Lookup.run({ miss, hit, unknown }, { "nebulon" }, {
+                search = { query = "nebulon" },
+                probe = function(candidates) return Probe.run(renderer, candidates) end,
+            })
+            local visible = {}
+            for _, result in ipairs(results) do visible[#visible + 1] = result.mdict.id end
+            assert.same({ "hit", "unknown" }, visible)
+        end)
+        builds[hash] = previous
+        assert(ok, err)
     end)
 end)
 
@@ -319,6 +371,127 @@ describe("webview renderer", function()
 
     local doc_a = { dict_id = "a", cache_root = "/c", stylesheets = {} }
     local doc_b = { dict_id = "b", cache_root = "/c", stylesheets = {} }
+
+    it("keeps a preloaded launcher when only the page icon was missing", function()
+        local bridge, sch = fake_bridge(), scheduler()
+        bridge.preview_pause, bridge.entry_resource = true, "favicon.ico"
+        local wr = renderer(bridge, sch)
+        local preview_id = wr.max_slots + 1
+        local job = assert(wr:preloadPreview(doc_a, "<div>launcher</div>", function() return true end))
+        wr:finishJob(job)
+        assert.is_true(job.result)
+        assert.equal("", bridge.provided[5])
+
+        local next_job = wr:startJob(function()
+            local slot = assert(wr:document(doc_a, 1150, 1100, nil, true))
+            assert.equal(preview_id, slot.id)
+            assert.equal(1, bridge.loads)
+        end)
+        wr:finishJob(next_job)
+        assert(next_job.ok, next_job.err)
+    end)
+
+    it("abandons idle preview preloads when cache assets are missing", function()
+        local bridge, sch = fake_bridge(), scheduler()
+        bridge.preview_pause = true
+        local closed
+        function bridge:close(id) closed = id end
+        local wr = renderer(bridge, sch)
+        local job = assert(wr:preloadPreview(doc_a, "<div>launcher</div>", function() return true end))
+        wr:finishJob(job)
+        assert(job.ok, job.err)
+        assert.is_false(job.result)
+        assert.equal("", bridge.provided[5])
+        assert.equal(wr.max_slots + 1, closed)
+
+        local foreground = assert(wr:document(doc_a, 1150, 1100))
+        assert(wr:setEntry(foreground, { html = "<p>article</p>" }))
+        assert.equal("/cache/a/img/a.png", bridge.provided[5])
+    end)
+
+    it("pauses a retained tab preview and resumes it before reuse", function()
+        local bridge, sch = fake_bridge(), scheduler()
+        local transitions = {}
+        function bridge:setPreviewPaused(id, paused)
+            transitions[#transitions + 1] = { id, paused }
+        end
+        local wr = renderer(bridge, sch)
+        local preview_id = wr.max_slots + 1
+        local function prepare(on_acquire)
+            local job = wr:startJob(function()
+                assert(wr:document(doc_a, 1150, 1100, nil, true))
+                on_acquire()
+                return true
+            end)
+            wr:finishJob(job)
+            assert(job.ok, job.err)
+        end
+
+        prepare(function() assert.same({}, transitions) end)
+        assert(wr:document(doc_a, 1150, 1100))
+        assert.same({ { preview_id, true } }, transitions)
+
+        prepare(function()
+            assert.same({ { preview_id, true }, { preview_id, false } }, transitions)
+        end)
+        assert.same({ { preview_id, true }, { preview_id, false }, { preview_id, true } }, transitions)
+    end)
+
+    it("keeps a paused preview for ten minutes while preserving its remaining active age", function()
+        local bridge, sch = fake_bridge(), scheduler()
+        bridge.preview_pauses_renewal, bridge.renew_in = true, 10000
+        local delays, closed = {}, nil
+        local schedule = sch.schedule
+        sch.schedule = function(delay, fn)
+            delays[fn] = delay
+            schedule(delay, fn)
+        end
+        function bridge:setPreviewPaused() end
+        function bridge:close(id) closed = id end
+        local wr = renderer(bridge, sch)
+        local preview, active_deadline
+        local first = wr:startJob(function()
+            preview = assert(wr:document(doc_a, 1150, 1100, nil, true))
+            active_deadline = preview.renew_at
+            return true
+        end)
+        wr:finishJob(first)
+        assert(first.ok, first.err)
+        assert.equal(600, delays[preview.preview_expiry])
+        assert.is_nil(preview.renew_at)
+        wr:cancelPreviewPreload()
+        assert.equal(preview, wr.slots[preview.id])
+
+        local reopened = wr:startJob(function()
+            assert.equal(preview, assert(wr:document(doc_a, 1150, 1100, nil, true)))
+            assert.equal(1, bridge.loads)
+            assert.is_true(preview.renew_at >= active_deadline)
+            return true
+        end)
+        wr:finishJob(reopened)
+        assert(reopened.ok, reopened.err)
+        sch.run()
+        assert.equal(preview.id, closed)
+        assert.is_nil(wr.slots[preview.id])
+    end)
+
+    it("retires the preview WebView after a slow capture", function()
+        local bridge, sch = fake_bridge(), scheduler()
+        local closed
+        bridge.capture_wait = 350
+        function bridge:close(id) closed = id end
+        local wr = renderer(bridge, sch)
+        local preview_id = wr.max_slots + 1
+        local job = wr:startJob(function()
+            local preview = assert(wr:document(doc_a, 1150, 1100, nil, true))
+            assert.is_true(wr:renderPage(preview, 0, require("ffi").new("uint8_t[4]")))
+            return true
+        end)
+        wr:finishJob(job)
+        assert(job.ok, job.err)
+        assert.equal(preview_id, closed)
+        assert.is_nil(wr.slots[preview_id])
+    end)
 
     it("runs background jobs a step at a time while other work goes on", function()
         local bridge, sch = fake_bridge(), scheduler()

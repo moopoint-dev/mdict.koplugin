@@ -143,6 +143,20 @@ function Bridge.new(dex_path)
                 self.mid[name] = E.GetMethodID(env, cls, name, sig)
                 check(env, "method " .. name)
             end
+            -- A previous dex still supports previews, with the WebView left running while idle.
+            self.mid.setPreviewPaused = E.GetMethodID(env, cls, "setPreviewPaused", "(IZ)V")
+            if E.ExceptionCheck(env) ~= 0 then E.ExceptionClear(env) end
+            self.preview_pause = self.mid.setPreviewPaused ~= nil
+            if self.preview_pause then
+                local version_method = E.GetStaticMethodID(env, cls, "version", "()I")
+                if E.ExceptionCheck(env) ~= 0 then
+                    E.ExceptionClear(env)
+                elseif version_method ~= nil then
+                    local version = E.CallStaticIntMethodA(env, cls, version_method, nil)
+                    check(env, "HtmlRenderer.version")
+                    self.preview_pauses_renewal = version >= 5
+                end
+            end
             local major = tonumber(self:_readBytes("browserVersion")) or 0
             self.browser_major = major > 0 and major or nil
             self.compat_scripts = major < 85
@@ -190,6 +204,8 @@ function Bridge:_void(name, spec, ...)
             local kind, v = spec:sub(k, k), params[k]
             if kind == "i" then
                 args[k - 1].i = v
+            elseif kind == "z" then
+                args[k - 1].z = v and 1 or 0
             elseif kind == "b" then
                 local arr = bytes(env, v)
                 args[k - 1].l = arr
@@ -268,6 +284,10 @@ function Bridge:poll(timeout_ms)
         E.DeleteLocalRef(env, arr)
         return ffi.string(buf, len)
     end)
+end
+
+function Bridge:setPreviewPaused(slot, paused)
+    if self.mid.setPreviewPaused ~= nil then self:_void("setPreviewPaused", "iz", slot, paused) end
 end
 
 --- Draws the slot into memory at ptr (w*h RGBA pixels). The memory must stay
