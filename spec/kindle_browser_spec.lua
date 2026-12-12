@@ -87,27 +87,30 @@ describe("Kindle browser", function()
     end)
 
     it("ends browsers it started that outlived KOReader, and nothing else", function()
-        local dir = helper.tmpdir("kb-orphan")
+        local Cdp = require("renderers/cdp_pipe")
+        local fs = require("mdict/fs")
+        local root = helper.tmpdir("kb-orphan")
+        local children = {}
         local function start(env)
-            os.execute(string.format("env %s sleep 30 >/dev/null 2>&1 & echo $! > '%s/pid'", env, dir))
-            local f = assert(io.open(dir .. "/pid"))
-            local pid = f:read("*l")
-            f:close()
-            return pid
+            local child = assert(Cdp.spawn({ exe = "/bin/sleep", args = { "30" } }))
+            children[#children + 1] = child
+            assert(fs.writeAtomic(root .. "/proc/" .. child.pid .. "/environ", env))
+            return child
         end
-        local orphan = start("KO_DEVTOOLS_PIPE=1 KO_QUIET_LIPC=1")
-        local other = start("KO_DEVTOOLS_PIPE=1")
-        assert.truthy(io.open("/proc/" .. orphan .. "/environ"))
-        assert.is_true(KB.killOrphans() >= 1)
-        local function alive(pid)
-            local f = io.open("/proc/" .. pid .. "/stat")
-            local st = f and f:read("*a") or ""
-            if f then f:close() end
-            return st ~= "" and not st:match("^%d+ %b() Z")
-        end
-        assert.is_false(alive(orphan))
-        assert.is_true(alive(other))
-        os.execute("kill " .. other)
+        -- Restrict the scan to the two processes started by this test.
+        local previous = KB.root
+        KB.root = root
+        local ok, err = pcall(function()
+            local orphan = start("KO_DEVTOOLS_PIPE=1\0KO_QUIET_LIPC=1\0")
+            local other = start("KO_DEVTOOLS_PIPE=1\0")
+            assert.equal(1, KB.killOrphans())
+            assert.equal("killed by signal 9", orphan:exitStatus())
+            assert.is_nil(other:exitStatus())
+        end)
+        KB.root = previous
+        for i = #children, 1, -1 do children[i]:close(0) end
+        fs.removeTree(root)
+        assert(ok, err)
     end)
 end)
 

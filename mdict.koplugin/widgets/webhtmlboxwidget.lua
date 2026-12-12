@@ -279,7 +279,9 @@ function WebHtmlBoxWidget:_render(prepared)
             end, delay)
             self.page_job = job
         end
-    elseif not self._prefetch then
+    elseif not self._prefetch or turned then
+        -- A quick page turn can leave a callback queued for the previous page.
+        if self._prefetch then UIManager:unschedule(self._prefetch) end
         self._prefetch = function()
             self._prefetch = nil
             if not self.freed then self:_readLinks(n) end

@@ -144,6 +144,59 @@ describe("search probe reuse", function()
         builds[hash] = previous
         assert(ok, err)
     end)
+
+    it("filters HKOUP misses with the revised launcher using the shared matcher", function()
+        local fs = require("mdict/fs")
+        local root = require("spec.helper").tmpdir("revised-hkoup-launcher")
+        local Lookup = require("mdict/lookup")
+        local Probe = require("renderers/search_probe")
+        local path = "hkoup-search.js"
+        local builds = require("renderers/kindle-search/manifest")[path].builds
+        local revised = builds[0x287a8197]
+        local source = "/* HKOUP launcher fixture */"
+        local hash = require("mdict/zlib").crc32(0, source)
+        local file = root .. "/" .. path
+        assert(fs.writeAtomic(file, source))
+
+        local function dictionary(id, launcher)
+            return {
+                id = id, title = id,
+                lookup = function(_, key)
+                    if key ~= ":hkoup-search" then return {} end
+                    return { { key = key, record = '<section data-hkoup-search-command></section>'
+                        .. '<script src="hkoup-search.js"></script>' } }
+                end,
+                resource = function(_, name)
+                    if name == path then return launcher end
+                end,
+            }
+        end
+
+        local renderer = { probeSearch = function(_, html, files, books)
+            assert.equal(2, #books)
+            assert.equal("hkoup-probe.js", books[1].matcher)
+            assert.equal(books[1].matcher, books[2].matcher)
+            local _, module_count = html:gsub('data%-mdict%-module="hkoup%-probe%.js"', "")
+            assert.equal(1, module_count)
+            assert.truthy(fs.isFile(files[books[1].matcher]))
+            return { ["1"] = false, ["2"] = true }
+        end }
+        local previous = builds[hash]
+        -- Use the packaged build with a synthetic launcher instead of a user's MDD.
+        builds[hash] = revised and { name = revised.name, size = #source, probe = revised.probe }
+        local ok, err = pcall(function()
+            local dicts = { dictionary("miss", file), dictionary("hit", file), dictionary("unknown") }
+            local results = Lookup.run(dicts, { "nebulon" }, {
+                search = { query = "nebulon" },
+                probe = function(candidates) return Probe.run(renderer, candidates) end,
+            })
+            local visible = {}
+            for _, result in ipairs(results) do visible[#visible + 1] = result.mdict.id end
+            assert.same({ "hit", "unknown" }, visible)
+        end)
+        builds[hash] = previous
+        assert(ok, err)
+    end)
 end)
 
 describe("HKOUP launchers", function()

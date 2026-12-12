@@ -129,9 +129,15 @@ describe("Kindle browser check", function()
     end)
 
     it("runs on the machine running the specs", function()
+        local fs = require("mdict/fs")
         local r = Check.collect({ model = "test", is_kindle = false })
         assert.truthy(r:find("Device: test (not a Kindle)", 1, true))
-        assert.truthy(r:find("\nMemory: %d+ MB total"))
+        local meminfo = fs.readAll("/proc/meminfo")
+        if meminfo and meminfo:match("MemTotal:%s+%d+ kB") then
+            assert.truthy(r:find("\nMemory: %d+ MB total"))
+        else
+            assert.truthy(r:find("\nMemory: ? total", 1, true))
+        end
         assert.truthy(r:find("\nProcesses: %d+\n"))
     end)
 end)

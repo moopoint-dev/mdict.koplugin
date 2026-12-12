@@ -962,13 +962,12 @@ describe("WebView widgets", function()
         assert.equal(box, box.slot.owner)
         assert.truthy(box:_pageBb(1))
 
-        -- a result wanted before its background layout is done is finished at once
+        -- it is reused when the reader gets there
         dql.dict_index, dql.definition = 3, long.definition
         local w2 = Manager.widget(state, dql, long)
         assert.equal(p2.widget, w2)
         dql.mdict_widget = w2
-        -- once shown, its next page is drawn in the background too; work on the entry
-        -- meanwhile (here its links) waits for that to finish first
+        -- A search in the shown entry waits for its next page's render to finish.
         local b2 = w2.htmlbox_widget
         assert.is_true(b2.page_count > 1)
         b2:_render()
@@ -976,7 +975,7 @@ describe("WebView widgets", function()
         assert.is_falsy(page_job.done)
         assert.is_nil(b2.page_cache[2])
         UIManager:runTasks()
-        b2:_links()
+        assert.is_true(b2:findText("lorem"))
         assert.is_true(page_job.done)
         assert.truthy(b2.page_cache[2])
         b2:freeBb()
@@ -984,8 +983,18 @@ describe("WebView widgets", function()
         Manager.prefetch(state, dql)
         local p3 = assert(dql.mdict_prefetch)
         assert.equal(4, p3.index)
+        -- Leave the layout waiting on Chromium after the first scheduler step.
+        local browser = b2.renderer.bridge
+        local poll = browser.poll
+        browser.poll = function(bridge, timeout)
+            if timeout ~= 0 then return poll(bridge, timeout) end
+        end
+        local ran, err = pcall(UIManager.runTasks, UIManager)
+        browser.poll = poll
+        assert(ran, err)
+        assert.is_true(p3.started)
+        assert.is_falsy(p3.job.done)
         dql.dict_index, dql.definition = 4, split.definition
-        assert.is_falsy(p3.widget)
         local w3 = assert(Manager.widget(state, dql, split))
         assert.equal(p3.widget, w3)
         assert.truthy(w3.htmlbox_widget.page_cache[1])

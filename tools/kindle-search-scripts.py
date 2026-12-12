@@ -56,6 +56,7 @@ def main():
         asset = Path(source)
         packed = source == "monokakido/dictionary-settings.js"
         builds = {}
+        probes = {}
         for checkout in args.exporters:
             original = (checkout / source).read_bytes()
             crc = zlib.crc32(original)
@@ -74,11 +75,15 @@ def main():
                 # Reuse the browser's matching functions with a loader supplied by KOReader.
                 start = compiled.index(b"  async function posting(")
                 end = compiled.index(b"  function node(", start)
-                probe = name.replace("hkoup-search", "hkoup-probe")
-                generated[probe] = (header.encode() + b"MDictProbe.register(function (load) {\n"
+                code = (header.encode() + b"MDictProbe.register(function (load) {\n"
                     b"  function openAsset(base, name) { return { promise: load(name) }; }\n"
                     + compiled[start:end]
                     + b"  return { posting, wordFamily, advancedPhrases, exampleRows };\n});\n")
+                probe = probes.get(code)
+                if probe is None:
+                    probe = name.replace("hkoup-search", "hkoup-probe")
+                    generated[probe] = code
+                    probes[code] = probe
             builds[crc] = (name, len(original), probe)
         for path in paths:
             manifest.append(f'    ["{path}"] = {{')

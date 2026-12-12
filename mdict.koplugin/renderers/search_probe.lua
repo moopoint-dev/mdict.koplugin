@@ -21,20 +21,23 @@ local index_dirs = { hkoup = "hkoup-index/", monokakido = "monokakido-search/" }
 local function probe_document()
     if document then return document, files end
     local names = {}
+    local map = { ["polyfills.js"] = compiled .. "polyfills.js", ["probe-v1.js"] = dir .. "/probe-v1.js" }
     for _, path in ipairs({ HK, MK_MATCHER, MK_OXFORD }) do
         for _, build in pairs(builds[path].builds) do
-            names[#names + 1] = build.probe or build.name
+            local name = build.probe or build.name
+            if not map[name] then
+                map[name] = compiled .. name
+                names[#names + 1] = name
+            end
         end
     end
     table.sort(names)
-    local map = { ["polyfills.js"] = compiled .. "polyfills.js", ["probe-v1.js"] = dir .. "/probe-v1.js" }
     local html = {
         '<!doctype html><meta charset="utf-8">',
         '<script src="/__file__/polyfills.js"></script>',
         '<script src="/__file__/probe-v1.js"></script>',
     }
     for _, name in ipairs(names) do
-        map[name] = compiled .. name
         html[#html + 1] = ('<script data-mdict-module="%s" src="/__file__/%s"></script>'):format(name, name)
     end
     document, files = table.concat(html), map

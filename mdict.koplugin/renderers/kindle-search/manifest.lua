@@ -24,6 +24,7 @@ return {
     ["hkoup-search.js"] = {
         builds = {
             [3562764526] = { name = "hkoup-search.js", size = 32418, probe = "hkoup-probe.js" },
+            [679117207] = { name = "hkoup-search-287a8197.js", size = 33026, probe = "hkoup-probe.js" },
         },
     },
     ["hkoup-word-list.js"] = {
