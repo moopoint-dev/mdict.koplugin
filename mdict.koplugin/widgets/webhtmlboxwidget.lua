@@ -634,6 +634,18 @@ function WebHtmlBoxWidget:scrollPane(direction)
     if res and res.handled then return self:_showEntryChange(res) end
 end
 
+local function inline_search_change(box, change)
+    local slot = box.slot
+    local page_key = slot and slot.owner == box and slot.key == box.slot_key
+        and box.page_cache[1] and not box.page_stale[1] and box.inline_page_key
+    if not box:_ensure() then return end
+    return {
+        tab = change.tab, mode = change.mode, exactCase = change.exactCase,
+        keepInlineArticle = true, prepareFirstPage = true,
+        inlinePageKey = slot == box.slot and page_key or nil,
+    }
+end
+
 function WebHtmlBoxWidget:selectSearch(change, on_changed)
     if self.freed or self.search_job then return end
     local renderer = self.renderer
@@ -644,7 +656,12 @@ function WebHtmlBoxWidget:selectSearch(change, on_changed)
         return true
     end
     if not (renderer.bridge.android and renderer.schedule and self.doc.search == "monokakido") then
-        if not self:_ensure() then return end
+        if renderer.bridge.kindle and self.doc.search == "monokakido" then
+            change = inline_search_change(self, change)
+            if not change then return end
+        elseif not self:_ensure() then
+            return
+        end
         local res, err = renderer:selectSearch(self.slot, change)
         if err then logger.warn("MDict: could not change search controls:", err) end
         return show(res)
@@ -663,20 +680,15 @@ function WebHtmlBoxWidget:selectSearch(change, on_changed)
     local slot, page, stale
     self.search_job = renderer:startJob(function(job)
         while prefetch and not prefetch.done and not job.cancelled do coroutine.yield() end
-        local old_slot = self.slot
-        local old_page_key = old_slot and old_slot.owner == self and old_slot.key == self.slot_key
-            and self.page_cache[1] and not self.page_stale[1] and self.inline_page_key
-        if job.cancelled or not self:_ensure() then return end
+        if job.cancelled then return end
+        local options = inline_search_change(self, change)
+        if not options then return end
         slot = self.slot
         slot.job = job
         local previews = self.tab_previews
         local preview = previews and previews[change.tab]
-        local res, err = renderer:selectSearch(slot, {
-            tab = change.tab, mode = change.mode, exactCase = change.exactCase,
-            keepInlineArticle = true, prepareFirstPage = true,
-            inlinePageKey = old_slot == slot and old_page_key or nil,
-            previewTab = preview and change.tab or nil,
-        })
+        options.previewTab = preview and change.tab or nil
+        local res, err = renderer:selectSearch(slot, options)
         if not (res and res.handled) then return res, err end
         if res.reusedInlinePage then return res end
 

@@ -2188,8 +2188,32 @@
     return null;
   }
 
-  // The exporter supplies both the posting loader and the rows matched by
-  // Equals. Keep references during the lookup and package rows after painting.
+  // The launcher reruns every tab's matcher even when only the selected tab
+  // changes. Keep small results from work it already does in this popup.
+  function reuseMonokakidoMatch(cache, name, match, receiver, args) {
+    var tab = args[0], query = args[1], mode = args[2], options = args[4], exactCase = !!args[5];
+    var entry = cache.find(function (item) {
+      return item.tab === tab && item.name === name && item.query === query && item.mode === mode &&
+        item.options === options && item.exactCase === exactCase;
+    });
+    if (entry && entry.result) {
+      return Promise.resolve({ primary: entry.result.primary.slice(), anagrams: entry.result.anagrams.slice() });
+    }
+    var result = match.apply(receiver, args);
+    if (!entry) {
+      if (cache.length >= 32) cache.shift();
+      entry = { tab: tab, name: name, query: query, mode: mode, options: options, exactCase: exactCase };
+      cache.push(entry);
+    }
+    Promise.resolve(result).then(function (rows) {
+      if (rows && Array.isArray(rows.primary) && Array.isArray(rows.anagrams) && Object.keys(rows).length === 2 &&
+          rows.primary.length + rows.anagrams.length <= 512) entry.result = rows;
+    }, function () { /* a failed match can be retried */ });
+    return result;
+  }
+
+  // Observe the matcher while the launcher loads it. Android shares the
+  // Equals rows with its preview WebView. Kindle keeps them in the active page.
   function observeMonokakidoMatcher(api) {
     if (observedSearchMatchers.has(api) || typeof api.put !== "function") return;
     var put = api.put;
@@ -2203,7 +2227,9 @@
             if (typeof match !== "function") return;
             try {
               value[name] = function (tab, query, mode, load, options, exactCase) {
-                if (mode !== "equals" || !Array.isArray(tab)) return match.apply(this, arguments);
+                if (!Array.isArray(tab)) return match.apply(this, arguments);
+                if (state.searchMatchCache) return reuseMonokakidoMatch(state.searchMatchCache, name, match, this, arguments);
+                if (mode !== "equals") return match.apply(this, arguments);
                 var preview = state.previewMatches;
                 var cached = preview && preview.get(equalsMatchKey(name, tab, query, exactCase));
                 if (cached) return Promise.resolve({ primary: cached.primary.slice(), anagrams: cached.anagrams.slice() });
@@ -2259,8 +2285,9 @@
       var api = window.monokakidoSearch;
       if (opts.warmEnds && search.native) state.equalsMatches = new Map();
       if (opts.previewTab !== undefined) state.previewMatches = readPreviewMatches(opts.previewMatches, base, search.query);
+      if (opts.cacheSearchMatches && search.native) state.searchMatchCache = [];
       // A later lookup can supply a snapshot even if this preview had to match normally.
-      if (state.equalsMatches || opts.previewTab !== undefined) observeMonokakidoMatcher(api);
+      if (state.equalsMatches || opts.previewTab !== undefined || opts.cacheSearchMatches) observeMonokakidoMatcher(api);
       var useEndsIndex = state.equalsMatches && (!view || view.mode === "equals");
       if (useEndsIndex && !endsIndexes.has(base)) mountingEndsIndex = new Map();
       var ready;
@@ -2622,6 +2649,7 @@
       state.search = opts.search || null;
       state.endsIndex = null;
       state.equalsMatches = state.previewMatches = null;
+      state.searchMatchCache = null;
       body.classList.toggle("mdict-search", !!state.search);
       state.slices = null;
       content().style.transform = "";

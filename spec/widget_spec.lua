@@ -90,13 +90,17 @@ describe("WebView widgets", function()
         return r[1].mdict.html
     end
 
-    it("reuses the rendered inline article only while a match-mode switch leaves its page valid", function()
+    local function check_inline_article_reuse(platform)
         local schedule, unschedule = renderer.schedule, renderer.unschedule
-        local android, capture = bridge.android, bridge.capture
+        local android, kindle, capture = bridge.android, bridge.kindle, bridge.capture
         renderer.schedule = function(delay, fn) UIManager:scheduleIn(delay, fn) end
         renderer.unschedule = function(fn) UIManager:unschedule(fn) end
-        -- The device bridge exposes the Android module with JNI functions.
-        bridge.android = { jni = { attach = function() end } }
+        if platform == "Android" then
+            -- The device bridge exposes the Android module with JNI functions.
+            bridge.android = { jni = { attach = function() end } }
+        else
+            bridge.kindle = {}
+        end
         local w
         local ok, err = pcall(function()
             local loaded, captures = {}, 0
@@ -190,12 +194,18 @@ describe("WebView widgets", function()
             assert.equal(2, box.search_controls.tabs[1].count)
             assert.same({ "entry://word", "entry://other" }, loaded)
         end)
-        bridge.android, bridge.capture = android, capture
+        bridge.android, bridge.kindle, bridge.capture = android, kindle, capture
         if w then w:free() end
         UIManager:runTasks()
         renderer.schedule, renderer.unschedule = schedule, unschedule
         assert(ok, err)
-    end)
+    end
+
+    for _, platform in ipairs({ "Android", "Kindle" }) do
+        it("reuses the rendered inline article only while its page stays valid on " .. platform, function()
+            check_inline_article_reuse(platform)
+        end)
+    end
 
     it("keeps the shown page responsive while Android changes a Monokakido tab or match mode", function()
         local schedule, unschedule = renderer.schedule, renderer.unschedule

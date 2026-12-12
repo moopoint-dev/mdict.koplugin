@@ -797,6 +797,8 @@ describe("DevTools bridge", function()
         asset("style", ".mk-dynamic-list { overflow-y: auto; max-height: var(--mk-dynamic-list-height, 260px); }"
             .. " .mk-dynamic-list li { height: 30px; }")
         write(work .. "/monokakido-search/matcher.js", ([[monokakidoSearch.put({ search: async function (tab, query, mode, load) {
+            window.matchCalls = window.matchCalls || {};
+            window.matchCalls[mode] = (window.matchCalls[mode] || 0) + 1;
             if (mode === "equals") {
                 window.equalsCalls = (window.equalsCalls || 0) + 1;
                 await load(tab[2][0][2]);
@@ -848,12 +850,44 @@ describe("DevTools bridge", function()
             assert(wr:setEntry(slot, entry))
             assert.same(before, position())
 
+            bridge.kindle = {}
+            doc.dict_id = "monokakido-kindle-test"
+            slot = assert(wr:document(doc, 650, 320))
+            entry.search.native = true
+            entry.search.query = "preview"
+            entry.search.view = { mode = "equals", scope = 0 }
+            local first_kindle = assert(wr:setEntry(slot, entry))
+            local function kindle_matches()
+                local reply = assert(cdp:call("Runtime.evaluate", {
+                    returnByValue = true, expression = "window.matchCalls",
+                }, bridge.slots[slot.id].session, 4))
+                assert.is_nil(reply.exceptionDetails)
+                return reply.result.value
+            end
+            assert.is_false(first_kindle.warmEnds)
+            assert.is_nil(bridge.slots[2])
+            assert.same({ equals = 2 }, kindle_matches())
+            local example = assert(wr:selectSearch(slot, { tab = 1, prepareFirstPage = true }))
+            assert.equal(1, example.searchView.scope)
+            assert.equal("entry://word%200#example", assert(wr:links(slot))[1].uri)
+            assert.same({ equals = 2 }, kindle_matches())
+            assert.equal("starts", assert(wr:selectSearch(slot, { mode = "starts" })).searchView.mode)
+            assert.same({ equals = 2, starts = 2 }, kindle_matches())
+            assert.equal("equals", assert(wr:selectSearch(slot, { mode = "equals" })).searchView.mode)
+            assert.equal("starts", assert(wr:selectSearch(slot, { mode = "starts" })).searchView.mode)
+            assert.same({ equals = 2, starts = 2 }, kindle_matches())
+            entry.search.query = "another word"
+            assert(wr:setEntry(slot, entry))
+            assert.same({ equals = 4, starts = 2 }, kindle_matches())
+            bridge.kindle = nil
+
             doc.dict_id = "monokakido-native-test"
             slot = assert(wr:document(doc, 650, 320))
             -- Request the same opportunistic work that an Android render schedules.
             bridge.android = { jni = { attach = function() end } }
             wr.schedule = function() error("the renderer should only warm after the widget paints") end
             entry.search.native = true
+            entry.search.query = "word"
             entry.search.view = { mode = "equals", scope = 0 }
             local native = assert(wr:setEntry(slot, entry))
             assert.equal("search-pages", native.mode)
